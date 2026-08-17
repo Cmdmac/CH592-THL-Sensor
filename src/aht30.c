@@ -1,0 +1,84 @@
+/********************************** (C) COPYRIGHT *******************************
+ * File Name          : aht30.c
+ * Description        : AHT30 Temperature & Humidity Sensor Driver
+ *******************************************************************************/
+
+#include "aht30.h"
+#include "app_i2c.h"
+#include "CH59x_common.h"
+
+/* Send calibration enable command before first measurement */
+static int aht30_send_calibrate(void)
+{
+    uint8_t cmd[3] = {AHT30_CMD_CALIBRATE, 0x08, 0x00};
+    return i2c_write_to(AHT30_ADDR, cmd, 3, true, true);
+}
+
+int aht30_init(void)
+{
+    int ret;
+
+    /* Send calibration/initialization command */
+    ret = aht30_send_calibrate();
+    if (ret != 0) {
+        return ret;
+    }
+
+    DelayMs(40);  /* Wait for calibration to complete */
+
+    return 0;
+}
+
+int aht30_read(aht30_data_t *data)
+{
+    uint8_t cmd[3] = {AHT30_CMD_TRIGGER, 0x33, 0x00};
+    uint8_t buf[6];
+    int ret;
+    uint32_t raw_hum, raw_temp;
+
+    if (!data) {
+        return -1;
+    }
+
+    data->valid = false;
+
+    /* Send measurement trigger command */
+    ret = i2c_write_to(AHT30_ADDR, cmd, 3, true, true);
+    if (ret != 0) {
+        return ret;
+    }
+
+    /* Wait for measurement to complete (max 80ms for AHT30) */
+    DelayMs(AHT30_MEAS_DELAY_MS);
+
+    /* Read 6 bytes: status + humidity(2B) + temperature(2B) + CRC */
+    ret = i2c_read_from(AHT30_ADDR, buf, 6, true, 500);
+    if (ret < 6) {
+        return -2;  /* Not enough data received */
+    }
+
+    /* Check status byte bit7: 0=busy, 1=idle (data ready) */
+    if ((buf[0] & 0x80) == 0) {
+        return -3;  /* Sensor still busy */
+    }
+
+    /* Parse raw data (20-bit results in upper bits) */
+    raw_hum   = ((uint32_t)buf[1] << 12) | ((uint32_t)buf[2] << 4) | (buf[3] >> 4);
+    raw_temp = ((uint32_t)(buf[3] & 0x0F) << 16) | ((uint32_t)buf[4] << 8) | buf[5];
+
+    /* Convert to physical values:
+     * Humidity   = raw / 2^20 * 100  (%RH)
+     * Temperature = raw / 2^20 * 200 - 50 (°C)
+     */
+    data->humidity    = (float)raw_hum  * 100.0f / 1048576.0f;   /* 2^20 */
+    data->temperature = (float)raw_temp * 200.0f / 1048576.0f - 50.0f;
+
+    /* Clamp to reasonable ranges */
+    if (data->humidity < 0.0f)    data->humidity    = 0.0f;
+    if (data->humidity > 100.0f)  data->humidity    = 100.0f;
+    if (data->temperature < -40.0f) data->temperature = -40.0f;
+    if (data->temperature > 85.0f)  data->temperature = 85.0f;
+
+    data->valid = true;
+    return 0;
+}
