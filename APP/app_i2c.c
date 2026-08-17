@@ -1,523 +1,188 @@
 /********************************** (C) COPYRIGHT *******************************
  * File Name          : app_i2c.c
- * Author             : WCH
- * Version            : V1.0
- * Date               : 2022/11/04
- * Description        : 
+ * Author             : WCH (adapted to software I2C)
+ * Version            : V1.1
+ * Date               : 2026/08/17
+ * Description        : Software (bit-bang) I2C master on CH592F.
+ *                      NOTE: CH592 hardware I2C is fixed to PB14/PB15 and can NOT
+ *                      be remapped to PA14/PA15 (see RB_PIN_I2C in CH59x_gpio.c:
+ *                      "I2C: PB14/PB15 -> PB14/PB15"). This board wires the I2C bus
+ *                      to PA14(SCL)/PA15(SDA), so we drive it with GPIO bit-bang.
  *********************************************************************************
  * Copyright (c) 2021 Nanjing Qinheng Microelectronics Co., Ltd.
- * Attention: This software (modified or not) and binary are used for 
+ * Attention: This software (modified or not) and binary are used for
  * microcontroller manufactured by Nanjing Qinheng Microelectronics.
  *******************************************************************************/
 
 #include "app_i2c.h"
 #include "CH59x_common.h"
 
-/**
- * Note: 主机与从机的DEBUG接口需要同时打开或关闭，
- * 否则会产生时序问题。
+/* ---- Pin assignment for THIS board (confirmed by user) ---- */
+#define I2C_SCL_PIN   GPIO_Pin_14   /* PA14 - SCL */
+#define I2C_SDA_PIN   GPIO_Pin_15   /* PA15 - SDA */
+
+/* Approx per-edge delay. I2C is tolerant of slower clocks; this yields a
+ * comfortable standard-mode (~100 kHz) bit rate on a 60 MHz core. */
+#define I2C_DELAY()   do { volatile uint32_t _c = 600; while (_c--) { __asm__ volatile ("nop"); } } while (0)
+
+/* ---- Open-drain emulation on GPIOA ----
+ * Released line  -> pin = input with pull-up  -> driven HIGH by pull-up
+ * Driven line    -> pin = output, OUT bit = 0  -> driven LOW
  */
-// #define CONFIG_I2C_DEBUG
+static inline void i2c_sda_high(void) { R32_PA_DIR &= ~I2C_SDA_PIN; }                 /* release -> high */
+static inline void i2c_sda_low(void)  { R32_PA_OUT &= ~I2C_SDA_PIN; R32_PA_DIR |= I2C_SDA_PIN; } /* drive low */
+static inline uint8_t i2c_sda_val(void) { return (R32_PA_PIN & I2C_SDA_PIN) ? 1 : 0; }
 
-#ifdef CONFIG_I2C_DEBUG
-#define I2C_DBG(...)    PRINT(__VA_ARGS__)
-#else
-#define I2C_DBG(...)
-#endif
-static volatile uint8_t i2c_state;
-static volatile uint8_t i2c_slave_addr_rw;
-static volatile uint8_t i2c_send_stop;  // should the transaction end with a stop
-static volatile uint8_t i2c_in_repstart;     // in the middle of a repeated start
+static inline void i2c_scl_low(void)  { R32_PA_OUT &= ~I2C_SCL_PIN; R32_PA_DIR |= I2C_SCL_PIN; I2C_DELAY(); }
 
-static uint8_t i2c_master_buffer[I2C_BUFFER_LENGTH];
-static volatile uint8_t i2c_master_buffer_index;
-static uint8_t i2c_master_buffer_length;
+/* Release SCL and wait until it is actually high (handles clock stretching). */
+static void i2c_scl_high(void)
+{
+    volatile uint16_t t = 0;
+    R32_PA_DIR &= ~I2C_SCL_PIN;   /* release SCL -> pull-up pulls high */
+    while (!(R32_PA_PIN & I2C_SCL_PIN) && (t < 6000)) {
+        I2C_DELAY();
+        t++;
+    }
+}
 
-static uint8_t i2c_slave_txbuffer[I2C_BUFFER_LENGTH];
-static volatile uint8_t i2c_slave_txbuffer_index;
-static uint8_t i2c_slave_txbuffer_length;
+static void i2c_start(void)
+{
+    i2c_scl_high();    /* ensure SCL high */
+    i2c_sda_high();    /* SDA high */
+    I2C_DELAY();
+    i2c_sda_low();     /* SDA low while SCL high => START (or repeated START) */
+    I2C_DELAY();
+    i2c_scl_low();     /* SCL low */
+    I2C_DELAY();
+}
 
-static uint8_t i2c_slave_rxbuffer[I2C_BUFFER_LENGTH];
-static volatile uint8_t i2c_slave_rxbuffer_index;
+static void i2c_stop(void)
+{
+    i2c_sda_low();     /* SDA low */
+    i2c_scl_high();    /* SCL high */
+    I2C_DELAY();
+    i2c_sda_high();    /* SDA high while SCL high => STOP */
+    I2C_DELAY();
+}
 
-static uint8_t is_nack_sent = false;
+static void i2c_write_bit(uint8_t bit)
+{
+    if (bit) i2c_sda_high(); else i2c_sda_low();
+    i2c_scl_high();
+    i2c_scl_low();
+}
 
-static volatile uint8_t i2c_error;
+static uint8_t i2c_read_bit(void)
+{
+    uint8_t b;
+    i2c_sda_high();    /* release SDA so the slave can drive it */
+    i2c_scl_high();
+    b = i2c_sda_val();
+    i2c_scl_low();
+    return b;
+}
 
-static struct i2c_slave_cb *slave_cb = NULL;
+/* Returns 0 on ACK (slave pulled SDA low), 1 on NACK. */
+static uint8_t i2c_write_byte(uint8_t b)
+{
+    uint8_t i, ack;
+    for (i = 0; i < 8; i++) {
+        i2c_write_bit((b & 0x80) ? 1 : 0);
+        b <<= 1;
+    }
+    i2c_sda_high();    /* release for ACK/NACK */
+    i2c_scl_high();
+    ack = i2c_sda_val();   /* 0 = ACK, 1 = NACK */
+    i2c_scl_low();
+    return ack;
+}
+
+/* ack = 1 -> master drives SDA low (ACK); ack = 0 -> master releases (NACK). */
+static void i2c_read_byte(uint8_t *b, uint8_t ack)
+{
+    uint8_t i, bit;
+    *b = 0;
+    for (i = 0; i < 8; i++) {
+        bit = i2c_read_bit();
+        *b = (uint8_t)((*b << 1) | bit);
+    }
+    i2c_write_bit(ack ? 0 : 1);
+}
 
 void i2c_app_init(uint8_t address)
 {
-    i2c_state = I2C_READY;
-    i2c_send_stop = true;
-    i2c_in_repstart = false;
+    (void)address;
 
-    GPIOB_ModeCfg(GPIO_Pin_14 | GPIO_Pin_15, GPIO_ModeIN_PU);
+    /* Configure PA14(SCL)/PA15(SDA) as input-pull-up (open-drain, released = high). */
+    GPIOA_ModeCfg(I2C_SCL_PIN | I2C_SDA_PIN, GPIO_ModeIN_PU);
+    R32_PA_OUT &= ~(I2C_SCL_PIN | I2C_SDA_PIN);   /* ensure OUT=0 when later driven low */
 
-    I2C_Init(I2C_Mode_I2C, 400000, I2C_DutyCycle_16_9, I2C_Ack_Enable,
-            I2C_AckAddr_7bit, address);
-
-    I2C_ITConfig(I2C_IT_BUF, ENABLE);
-    I2C_ITConfig(I2C_IT_EVT, ENABLE);
-    I2C_ITConfig(I2C_IT_ERR, ENABLE);
-    
-    PFIC_EnableIRQ(I2C_IRQn);
+    /* Bus idle: both lines released -> pulled high by the pull-ups. */
+    i2c_scl_high();
+    i2c_sda_high();
 }
 
+/* Slave mode is not implemented for this software master. Kept as a no-op so the
+ * public header API stays compatible. */
 void i2c_slave_cb_register(struct i2c_slave_cb *cb)
 {
-   slave_cb = cb;
+    (void)cb;
 }
 
 int i2c_write_to(uint8_t addr_7bit, const uint8_t *data, uint8_t length,
         uint8_t wait, uint8_t send_stop)
 {
-    if (length > I2C_BUFFER_LENGTH) {
-        return -I2C_NO_MEM;
-    }
+    uint8_t i, rc;
+    (void)wait;
 
-    if (i2c_state != I2C_READY) {
-        return -I2C_STATE;
-    }
-
-    if (!length) {
+    if (length == 0) {
         return 0;
     }
 
-    i2c_state = I2C_MTX;
-    i2c_send_stop = send_stop;
-
-    i2c_error = 0;
-
-    // initialize buffer iteration vars
-    i2c_master_buffer_index = 0;
-    i2c_master_buffer_length = length;
-
-    memcpy(i2c_master_buffer, data, length);
-
-    i2c_slave_addr_rw = I2C_WRITE;
-    i2c_slave_addr_rw |= addr_7bit << 1;
-
-    I2C_GenerateSTOP(DISABLE);
-
-    if (i2c_in_repstart == true) {
-        i2c_in_repstart = false;
-
-        do {
-            I2C_SendData(i2c_slave_addr_rw);
-        } while(R16_I2C_STAR1 & RB_I2C_BTF);
-
-        /* Disabled in IRS */
-        I2C_ITConfig(I2C_IT_BUF, ENABLE);
-        I2C_ITConfig(I2C_IT_EVT, ENABLE);
-        I2C_ITConfig(I2C_IT_ERR, ENABLE);
-    } else {
-        I2C_GenerateSTART(ENABLE);
+    i2c_start();
+    rc = i2c_write_byte((uint8_t)((addr_7bit << 1) | I2C_WRITE));
+    if (rc != 0) {                       /* address NACK */
+        if (send_stop) i2c_stop();
+        return -1;
     }
-
-    while(wait && (i2c_state == I2C_MTX)) {
-        continue;
+    for (i = 0; i < length; i++) {
+        rc = i2c_write_byte(data[i]);
+        if (rc != 0) {                   /* data NACK */
+            if (send_stop) i2c_stop();
+            return -2;
+        }
     }
-
-    if (i2c_error) {
-        return -i2c_error;
+    if (send_stop) {
+        i2c_stop();
     }
-
     return 0;
 }
 
 int i2c_read_from(uint8_t addr_7bit, uint8_t *data, uint8_t length,
         uint8_t send_stop, int timeout)
 {
-    int to = 0;
-    uint8_t forever = (timeout == -1);
+    uint8_t i, rc;
+    (void)timeout;
 
-    if (length > I2C_BUFFER_LENGTH) {
-        return -I2C_NO_MEM;
-    }
-
-    if (i2c_state != I2C_READY) {
-        return -I2C_STATE;
-    }
-
-    if (!length) {
+    if (length == 0) {
         return 0;
     }
 
-    i2c_state = I2C_MRX;
-    i2c_send_stop = send_stop;
-
-    i2c_error = 0;
-
-    // initialize buffer iteration vars
-    i2c_master_buffer_index = 0;
-    i2c_master_buffer_length = length - 1;
-
-    i2c_slave_addr_rw = I2C_READ;
-    i2c_slave_addr_rw |= addr_7bit << 1;
-
-    I2C_GenerateSTOP(DISABLE);
-
-    if (i2c_in_repstart == true) {
-        i2c_in_repstart = false;
-
-        do {
-            I2C_SendData(i2c_slave_addr_rw);
-        } while(R16_I2C_STAR1 & RB_I2C_BTF);
-
-        /* Disabled in IRS */
-        I2C_ITConfig(I2C_IT_BUF, ENABLE);
-        I2C_ITConfig(I2C_IT_EVT, ENABLE);
-        I2C_ITConfig(I2C_IT_ERR, ENABLE);
-    } else {
-        I2C_GenerateSTART(ENABLE);
+    /* A preceding i2c_write_to(..., send_stop=false) leaves the bus started
+     * (no STOP); calling i2c_start() here produces a correct repeated START. */
+    i2c_start();
+    rc = i2c_write_byte((uint8_t)((addr_7bit << 1) | I2C_READ));
+    if (rc != 0) {                       /* address NACK */
+        if (send_stop) i2c_stop();
+        return -1;
     }
-
-    // wait for read operation to complete
-    while (i2c_state == I2C_MRX) {
-        mDelaymS(1);
-        to++;
-        if (!forever && (to >= timeout)) {
-            break;
-        }
+    for (i = 0; i < length; i++) {
+        uint8_t last = (i == (uint8_t)(length - 1));
+        i2c_read_byte(&data[i], last ? 0 : 1);   /* ACK all but the last byte */
     }
-
-    if (i2c_master_buffer_index < length)
-        length = i2c_master_buffer_index;
-
-    // copy i2c buffer to data
-    memcpy(data, i2c_master_buffer, length);
-
-    return length;
-}
-
-#ifdef CONFIG_I2C_DEBUG
-static void print_i2c_irq_sta(uint32_t state)
-{
-    I2C_DBG("i2c irq: ( ");
-
-    if(state & RB_I2C_SB)
-        I2C_DBG("SB ");
-    if(state & RB_I2C_ADDR)
-        I2C_DBG("ADDR ");
-    if(state & RB_I2C_BTF)
-        I2C_DBG("BTF ");
-    if(state & RB_I2C_ADD10)
-        I2C_DBG("ADD10 ");
-    if(state & RB_I2C_STOPF)
-        I2C_DBG("STOP ");
-    if(state & RB_I2C_RxNE)
-        I2C_DBG("RxNE ");
-    if(state & RB_I2C_TxE)
-        I2C_DBG("TxE ");
-    if(state & RB_I2C_BERR)
-        I2C_DBG("BERR ");
-    if(state & RB_I2C_ARLO)
-        I2C_DBG("ARLO ");
-    if(state & RB_I2C_AF)
-        I2C_DBG("AF ");
-    if(state & RB_I2C_OVR)
-        I2C_DBG("OVR ");
-    if(state & RB_I2C_PECERR)
-        I2C_DBG("PECERR ");
-    if(state & RB_I2C_TIMEOUT)
-        I2C_DBG("TIMEOUT ");
-    if(state & RB_I2C_SMBALERT)
-        I2C_DBG("SMBALERT ");
-    if(state & (RB_I2C_MSL << 16))
-        I2C_DBG("MSL ");
-    if(state & (RB_I2C_BUSY << 16))
-        I2C_DBG("BUSY ");
-    if(state & (RB_I2C_TRA << 16))
-        I2C_DBG("TRA ");
-    if(state & (RB_I2C_GENCALL << 16))
-        I2C_DBG("GENCALL ");
-    if(state & (RB_I2C_SMBDEFAULT << 16))
-        I2C_DBG("SMBDEFAULT ");
-    if(state & (RB_I2C_SMBHOST << 16))
-        I2C_DBG("SMBHOST ");
-    if(state & (RB_I2C_DUALF << 16))
-        I2C_DBG("DUALF ");
-
-    I2C_DBG(")\n");
-}
-#else
-static inline void print_i2c_irq_sta(uint32_t state)
-{
-    (void)state;
-}
-#endif
-
-__INTERRUPT
-__HIGH_CODE
-void I2C_IRQHandler(void)
-{
-    uint32_t event = I2C_GetLastEvent();
-    print_i2c_irq_sta(event);
-
-    /* I2C Master */
-    if (event & (RB_I2C_MSL << 16)) {
-        if (event & RB_I2C_SB) {
-            /* Start condition sent, send address */
-            I2C_SendData(i2c_slave_addr_rw);
-            I2C_DBG("Master selected, send address\n");
-        }
-
-        /* I2C Master transmitter */
-        if (event & (RB_I2C_TRA << 16)) {
-            I2C_DBG("Master transmitter:\n");
-            /* Slave receiver acked address or sent bit */
-            if (event & (RB_I2C_ADDR | RB_I2C_BTF | RB_I2C_TxE | (RB_I2C_TRA << 16))) {
-                /* if there is data to send, send it, otherwise stop */
-                if (i2c_master_buffer_index < i2c_master_buffer_length) {
-                    I2C_SendData(i2c_master_buffer[i2c_master_buffer_index++]);
-                    I2C_DBG("  send (%#x)\n", 
-                            i2c_master_buffer[i2c_master_buffer_index - 1]);
-                } else {
-                    if (i2c_send_stop) {
-                        i2c_state = I2C_READY;
-                        I2C_GenerateSTOP(ENABLE);
-                        I2C_DBG("  send STOP\n");
-                    } else {
-                        i2c_in_repstart = true;
-                        /* we're gonna send the START, don't enable the interrupt. */
-                        I2C_ITConfig(I2C_IT_BUF, DISABLE);
-                        I2C_ITConfig(I2C_IT_EVT, DISABLE);
-                        I2C_ITConfig(I2C_IT_ERR, DISABLE);
-                        I2C_GenerateSTART(ENABLE);
-                        i2c_state = I2C_READY;
-                        I2C_DBG("  restart\n");
-                    }
-                }
-            }
-
-            /* Address or data sent, nack received */
-            if (event & RB_I2C_AF) {
-                I2C_ClearFlag(I2C_FLAG_AF);
-
-                i2c_error = I2C_MT_NACK;
-                i2c_state = I2C_READY;
-                I2C_GenerateSTOP(ENABLE);
-                I2C_DBG("  NACK received, sent stop\n");
-            }
-        } else {
-        /* I2C Master reveiver */
-            I2C_DBG("Master receiver:\n");
-
-            /* address sent, ack received */
-            if(event & RB_I2C_ADDR) { 
-                /* ack if more bytes are expected, otherwise nack */
-                if (i2c_master_buffer_length) {
-                    I2C_AcknowledgeConfig(ENABLE);
-                    I2C_DBG("  address sent\n");
-                    I2C_DBG("  ACK next\n");
-                } else {
-                    //XXX: Should not delay too match before NACK 
-                    I2C_AcknowledgeConfig(DISABLE);
-                    is_nack_sent = true;
-                    I2C_DBG("  address sent\n");
-                    I2C_DBG("  NACK next\n");
-                }
-            }
-
-            /* data reveived */
-            if (event & (RB_I2C_RxNE)) {
-                /* put byte into buffer */ 
-                i2c_master_buffer[i2c_master_buffer_index++] = I2C_ReceiveData();
-
-                if (i2c_master_buffer_index < i2c_master_buffer_length) {
-                    I2C_AcknowledgeConfig(ENABLE);
-                    I2C_DBG("  ACK next\n");
-                } else {
-                    //XXX: Should not delay too match before NACK 
-                    I2C_AcknowledgeConfig(DISABLE);
-                    I2C_DBG("  NACK next\n");
-
-                    if (is_nack_sent) {
-                        is_nack_sent = false;
-                        if (i2c_send_stop) {
-                            I2C_GenerateSTOP(ENABLE);
-                            i2c_state = I2C_READY;
-                            I2C_DBG("  send STOP\n");
-                        } else {
-                            i2c_in_repstart = true;
-                            /* we're gonna send the START, don't enable the interrupt. */
-                            I2C_ITConfig(I2C_IT_BUF, DISABLE);
-                            I2C_ITConfig(I2C_IT_EVT, DISABLE);
-                            I2C_ITConfig(I2C_IT_ERR, DISABLE);
-                            I2C_GenerateSTART(ENABLE);
-                            i2c_state = I2C_READY;
-                            I2C_DBG("  restart\n");
-
-                        }
-                    } else {
-                        is_nack_sent = true;
-                    }
-                }
-
-                I2C_DBG("  received data (%#x)\n", 
-                        i2c_master_buffer[i2c_master_buffer_index - 1]);
-
-            }
-
-            /* nack received */
-            if (event & RB_I2C_AF) {
-                I2C_ClearFlag(I2C_FLAG_AF);
-                /* put final byte into buffer */
-                i2c_master_buffer[i2c_master_buffer_index++] = I2C_ReceiveData();
-
-                if (i2c_send_stop) {
-                    i2c_state = I2C_READY;
-                    I2C_GenerateSTOP(ENABLE);
-                    I2C_DBG("  NACK received, send STOP\n");
-                } else {
-                    i2c_in_repstart = true;
-                    /* we're gonna send the START, don't enable the interrupt. */
-                    I2C_ITConfig(I2C_IT_BUF, DISABLE);
-                    I2C_ITConfig(I2C_IT_EVT, DISABLE);
-                    I2C_ITConfig(I2C_IT_ERR, DISABLE);
-                    I2C_GenerateSTART(ENABLE);
-                    i2c_state = I2C_READY;
-                    I2C_DBG("  restart\n");
-                }
-            }
-        }
-
-    } else {
-    /* I2C slave */
-        /* addressed, returned ack */
-        if (event & RB_I2C_ADDR) {
-
-            if (event & ((RB_I2C_TRA << 16) | RB_I2C_TxE)) {
-                I2C_DBG("Slave transmitter address matched\n");
-                
-                i2c_state = I2C_STX;
-                i2c_slave_txbuffer_index = 0;
-                i2c_slave_txbuffer_length = 0;
-
-                if (slave_cb && slave_cb->on_transmit) {
-                    slave_cb->on_transmit(i2c_slave_txbuffer, &i2c_slave_txbuffer_length);
-                }
-            } else {
-                I2C_DBG("Slave reveiver address matched\n");
-
-                i2c_state = I2C_SRX;
-                i2c_slave_rxbuffer_index = 0;
-            }
-        }
-
-        if (event & (RB_I2C_TRA << 16)) { //TODO: STOP?
-            /* Slave transmintter */
-            I2C_AcknowledgeConfig(ENABLE);
-            I2C_DBG("Slave transmitter:\n");
-
-            if (event & RB_I2C_AF) {
-                /* Nack received */
-                I2C_ClearFlag(I2C_FLAG_AF);
-                I2C_AcknowledgeConfig(ENABLE);
-                I2C_DBG("  Nack received\n");
-
-                /* leave slave receiver state */
-                i2c_state = I2C_READY;
-                /* clear status */
-                event = 0;
-            }
-
-            if (event & (RB_I2C_BTF | RB_I2C_TxE)) {
-                /* if there is more to send, ack, otherwise send 0xff */
-                if (i2c_slave_txbuffer_index < i2c_slave_txbuffer_length) {
-                    /* copy data to output register */
-                    I2C_SendData(i2c_slave_txbuffer[i2c_slave_txbuffer_index++]);
-                    I2C_DBG("  send (%#x)\n", 
-                        i2c_slave_txbuffer[i2c_slave_txbuffer_index - 1]);
-                } else {
-                    I2C_SendData(0xff);
-                    I2C_DBG("  no more data, send 0xff\n");
-                }
-            }
-        } else {
-            /* Slave receiver */
-            I2C_DBG("Slave receiver:\n");
-
-            if (event & RB_I2C_RxNE) {
-                /* if there is still room in the rx buffer */
-                if (i2c_slave_rxbuffer_index < I2C_BUFFER_LENGTH) {
-                    /* put byte in buffer and ack */
-                    i2c_slave_rxbuffer[i2c_slave_rxbuffer_index++] = I2C_ReceiveData();
-                    I2C_AcknowledgeConfig(ENABLE);
-                    I2C_DBG("  received (%#x)\n", 
-                            i2c_slave_rxbuffer[i2c_slave_rxbuffer_index - 1]);
-                } else {
-                    // otherwise nack
-                    I2C_AcknowledgeConfig(DISABLE);
-                }
-            }
-
-            if (event & RB_I2C_STOPF) {
-                /* ack future responses and leave slave receiver state */
-                R16_I2C_CTRL1 |= RB_I2C_PE; //clear flag
-
-                I2C_DBG("  reveive stop\n");
-
-                /* callback to user defined callback */
-                if (slave_cb && slave_cb->on_receive) {
-                    slave_cb->on_receive(i2c_slave_rxbuffer, i2c_slave_rxbuffer_index);
-                }
-                /* since we submit rx buffer , we can reset it */
-                i2c_slave_rxbuffer_index = 0;
-            }
-
-            if (event & RB_I2C_AF) {  
-                I2C_ClearFlag(I2C_FLAG_AF);
-
-                /* ack future responses */
-                I2C_AcknowledgeConfig(ENABLE);
-            }
-        }
+    if (send_stop) {
+        i2c_stop();
     }
-
-    if (event & RB_I2C_BERR) {
-        I2C_ClearFlag(RB_I2C_BERR);
-        I2C_GenerateSTOP(ENABLE);
-
-        i2c_error = I2C_BUS_ERROR;
-        I2C_DBG("RB_I2C_BERR\n");
-    }
-
-    if (event & RB_I2C_ARLO) {
-        I2C_ClearFlag(RB_I2C_ARLO);
-        
-        i2c_error = I2C_ARB_LOST;
-        I2C_DBG("RB_I2C_ARLO\n");
-    }
-
-    if (event & RB_I2C_OVR) {
-        I2C_ClearFlag(RB_I2C_OVR);
-        
-        i2c_error = I2C_OVR;
-        I2C_DBG("RB_I2C_OVR\n");
-    }
-
-    if (event & RB_I2C_PECERR) {
-        I2C_ClearFlag(RB_I2C_PECERR);
-        
-        i2c_error = I2C_PECERR;
-        I2C_DBG("RB_I2C_PECERR\n");
-    }
-
-    if (event & RB_I2C_TIMEOUT) {
-        I2C_ClearFlag(RB_I2C_TIMEOUT);
-        
-        i2c_error = I2C_TIMEOUT;
-        I2C_DBG("RB_I2C_TIMEOUT\n");
-    }
-
-    if (event & RB_I2C_SMBALERT) {
-        I2C_ClearFlag(RB_I2C_SMBALERT);
-        
-        i2c_error = I2C_SMBALERT;
-        I2C_DBG("RB_I2C_SMBALERT\n");
-    }
-
-    I2C_DBG("\n");
+    return (int)length;
 }

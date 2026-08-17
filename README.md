@@ -10,10 +10,11 @@ BTHome 集成 / ESPHome 代理）识别。
 
 | 传感器 | 型号 | I2C 地址 | 引脚 |
 |--------|------|----------|------|
-| 温湿度 | AHT30 | `0x38` | SCL→PA12, SDA→PA11 |
-| 环境光 | LTR-303ALS-01 | `0x29` (ADDR=GND) | SCL→PA12, SDA→PA11 |
+| 温湿度 | AHT30 | `0x38` | SCL→PA14, SDA→PA15 |
+| 环境光 | LTR-303ALS-01 | `0x29` (ADDR=GND) | SCL→PA14, SDA→PA15 |
 
-I2C 总线：`PA11`(SDA) / `PA12`(SCL)，400kHz，两传感器共享同一总线。
+I2C 总线：`PA14`(SCL) / `PA15`(SDA)，**软件 bit-bang I2C**（约 100kHz 标准模式），
+两传感器共享同一总线。详见下方"注意事项 → I2C 引脚"。
 
 ## BTHome v2 广播载荷
 
@@ -38,7 +39,7 @@ CH592-THL-Sensor/
 │   ├── broadcaster_main.c    # 主函数：BLE + I2C + 传感器初始化 + TMOS 主循环
 │   ├── aht30.h/.c           # AHT30 温湿度驱动 (I2C 0x38)
 │   ├── ltr303.h/.c          # LTR-303 环境光驱动 (I2C 0x29)
-│   ├── app_i2c.h/.c         # I2C 主机中断驱动（来自 WCH 示例）
+│   ├── app_i2c.h/.c         # 软件(bit-bang) I2C 主机驱动，固定使用 PA14(SCL)/PA15(SDA)
 │   ├── adc.h/.c             # 电池电量 ADC 采样
 │   ├── usb.h/.c             # USB 调试输出
 │   └── i2c_uart_demo.c      # （已排除编译）原 I2C 串口打印演示，仅供参考
@@ -73,9 +74,15 @@ CH592-THL-Sensor/
 
 ## 注意事项
 
-- **I2C 引脚**：`app_i2c.c` 的 `i2c_app_init()` 默认把 I2C 引脚配置为 **PB14/PB15**。
-  若你的原理图将 I2C 接在 **PA11/PA12**（如原理图标注），请同步修改 `i2c_app_init()`
-  内的引脚复用与 `GPIOB_ModeCfg` 调用，否则传感器无法被寻址。
+- **I2C 引脚（重要）**：CH592 的**硬件 I2C 外设固定映射在 PB14/PB15**，且 SDK 中
+  `RB_PIN_I2C` 的 remap 为 "PB14/PB15 → PB14/PB15"（**不可重映射到 PA**）。本板将 I2C
+  接在 **PA14(SCL)/PA15(SDA)**，因此 `app_i2c.c` 已改写为**软件 bit-bang I2C**（GPIO 开漏模拟），
+  对外仍提供 `i2c_app_init` / `i2c_write_to` / `i2c_read_from` 同样接口，传感器驱动无需改动。
+  若后续换板回到 PB14/PB15，把 `app_i2c.c` 顶部的 `I2C_SCL_PIN/I2C_SDA_PIN` 改回 PB14/PB15
+  并切回硬件 I2C 即可。
+- **上拉电阻**：I2C 总线 SCL/SDA 需上拉。软件 I2C 已开启 PA14/PA15 内部上拉，但在 400kHz 附近
+  建议 PCB 上预留 **4.7kΩ 外部上拉**到 VCC 以保证信号边沿与抗干扰（本实现的软件速率约 100kHz，
+  内部上拉通常即可工作）。
 - 若深睡唤醒后读数异常/冻结，可将 `aht30_init()` / `ltr303_init()` 也移入每个采样周期
   （`broadcaster.c` 的 `THL_ReadAndSend` 内）以重配传感器。
 - LTR-303 默认增益 `1X`、积分时间 `100ms`；弱光环境下改 `LTR303_GAIN_4X`/`8X` 可提升灵敏度。
