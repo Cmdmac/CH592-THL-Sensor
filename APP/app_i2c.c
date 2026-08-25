@@ -123,6 +123,18 @@ void i2c_app_init(uint8_t address)
     i2c_sda_high();
 }
 
+/* Probe a 7-bit address: START + (addr<<1|W) + STOP, no data byte.
+ * Returns 0 if the slave ACKs its address, -1 otherwise.
+ * Safe to call repeatedly (sends no payload, so it cannot disturb a slave). */
+int i2c_probe(uint8_t addr_7bit)
+{
+    uint8_t rc;
+    i2c_start();
+    rc = i2c_write_byte((uint8_t)((addr_7bit << 1) | I2C_WRITE));
+    i2c_stop();
+    return (rc == 0) ? 0 : -1;
+}
+
 /* Slave mode is not implemented for this software master. Kept as a no-op so the
  * public header API stays compatible. */
 void i2c_slave_cb_register(struct i2c_slave_cb *cb)

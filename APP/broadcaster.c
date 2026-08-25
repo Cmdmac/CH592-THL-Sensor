@@ -134,6 +134,32 @@ static void THL_ReadAndSend(uint16_t fast_ms)
     // 1) 重新初始化 I2C 主机（深睡唤醒后外设可能复位，热更新最稳妥）
     i2c_app_init(0x00);
 
+    // 1.5) 传感器上电 / 深睡唤醒后必须重新初始化：AHT30 需校准(0xBE)，LTR303 需软复位+使能。
+    //      原流程漏掉 init，导致 AHT30 未校准(恒 busy, err:-3) / LTR303 未使能。
+    ret = aht30_init();
+    if (ret != 0) {
+        PRINT("AHT30 init err:%d\r\n", ret);
+    }
+    ret = ltr303_init(LTR303_GAIN_1X, LTR303_INTEG_100MS);
+    if (ret != 0) {
+        PRINT("LTR303 init err:%d\r\n", ret);
+    }
+
+#if defined(THL_USB_LOG)
+    // 诊断：扫描总线上所有 ACK 的 7-bit 地址，确认 LTR303 是否真在 0x29（或别的地址），
+    //       以及 AHT30 是否在 0x38。看清"谁在总线上"是排查 -2 的关键。
+    {
+        uint8_t a;
+        PRINT("I2C scan:");
+        for (a = 0x08; a <= 0x77; a++) {
+            if (i2c_probe(a) == 0) {
+                PRINT(" 0x%02X", a);
+            }
+        }
+        PRINT("\r\n");
+    }
+#endif
+
     // 2) 读取温湿度
     ret = aht30_read(&th);
     if (ret == 0 && th.valid) {
@@ -143,6 +169,20 @@ static void THL_ReadAndSend(uint16_t fast_ms)
         tx100 = 0;
         hx100 = 0;
         PRINT("AHT30 read err:%d\r\n", ret);
+#if defined(THL_USB_LOG)
+        /* dump 原始 6 字节：区分"真 busy(bit7=0 但数据有效)"还是"读回全 0(总线异常)" */
+        {
+            uint8_t rb[6];
+            i2c_write_to(AHT30_ADDR, (uint8_t[]){AHT30_CMD_TRIGGER, 0x33, 0x00}, 3, true, true);
+            DelayMs(AHT30_MEAS_DELAY_MS);
+            if (i2c_read_from(AHT30_ADDR, rb, 6, true, 500) == 6) {
+                PRINT("  AHT30 raw: %02X %02X %02X %02X %02X %02X\r\n",
+                      rb[0], rb[1], rb[2], rb[3], rb[4], rb[5]);
+            } else {
+                PRINT("  AHT30 raw: read failed\r\n");
+            }
+        }
+#endif
     }
 
     // 3) 读取光照
@@ -190,10 +230,16 @@ static void THL_ReadAndSend(uint16_t fast_ms)
         GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv), &adv);
     }
 
-    // 7) 取消可能已有的关闭任务，重新排一个（避免叠加多次关广播）
+    // 7) 关闭广播任务。USB 日志(调试)模式下不自动关射频 -> 持续广播，
+    //    便于 nRF Connect 稳定抓到设备，隔离"看不到广播"是占空比问题还是 RF/天线硬件问题。
+    //    正式运行(无 THL_USB_LOG)仍按 ADV_FAST_MS 突发 + 深睡。
+#if defined(THL_USB_LOG)
+    tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);  /* 仅清掉可能遗留的关闭任务 */
+#else
     tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);
     tmos_start_task(Broadcaster_TaskID, BC_EVT_STOP_ADV,
                     MS1_TO_SYSTEM_TIME(fast_ms));
+#endif
 }
 
 /*********************************************************************

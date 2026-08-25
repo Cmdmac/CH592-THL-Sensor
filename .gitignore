@@ -75,6 +75,9 @@ Testing/
 # Build output
 obj/
 
+# WCH BLE 预编译协议栈库：编译必需，覆盖上面 "*.a" 的忽略规则
+!LIB/libCH59xBLE.a
+
 # WorkBuddy internal
 .workbuddy/
 

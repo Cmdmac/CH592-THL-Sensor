@@ -138,10 +138,9 @@
 #define BLE_TX_NUM_EVENT                    1
 #endif
 #ifndef BLE_TX_POWER
-// 极限省电：从 0dBm 降到 -10dBm。每包发射电流更低，且低电量(2.8V)时
-// 发射带载压降更小、ADC 读数更准。前提：ESPHome 代理离得近（同房间）。
-// 若 RSSI 变差/丢包，改回 LL_TX_POWEER_0_DBM 即可。
-#define BLE_TX_POWER                        LL_TX_POWEER_MINUS_10_DBM
+// THL 调试期：临时从 -10dBm 提到 0dBm，排除"功率太低导致 nRF Connect 扫不到"的干扰。
+// 量产省电时可改回 LL_TX_POWEER_MINUS_10_DBM（前提：ESPHome 代理离得近）。
+#define BLE_TX_POWER                        LL_TX_POWEER_0_DBM
 #endif
 #ifndef PERIPHERAL_MAX_CONNECTION
 #define PERIPHERAL_MAX_CONNECTION           1

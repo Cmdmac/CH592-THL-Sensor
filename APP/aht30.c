@@ -34,6 +34,7 @@ int aht30_read(aht30_data_t *data)
     uint8_t cmd[3] = {AHT30_CMD_TRIGGER, 0x33, 0x00};
     uint8_t buf[6];
     int ret;
+    uint8_t tries;
     uint32_t raw_hum, raw_temp;
 
     if (!data) {
@@ -48,18 +49,22 @@ int aht30_read(aht30_data_t *data)
         return ret;
     }
 
-    /* Wait for measurement to complete (max 80ms for AHT30) */
-    DelayMs(AHT30_MEAS_DELAY_MS);
-
-    /* Read 6 bytes: status + humidity(2B) + temperature(2B) + CRC */
-    ret = i2c_read_from(AHT30_ADDR, buf, 6, true, 500);
+    /* Poll status bit7 until idle (1). AHT30 measurement takes up to 80ms;
+       a fixed DelayMs(AHT30_MEAS_DELAY_MS) was borderline and often caught the
+       sensor still busy (bit7=0) although the data was already latched — that
+       caused the spurious -3. Poll instead, with a ~120ms timeout. */
+    for (tries = 0; tries < 30; tries++) {
+        DelayMs(4);
+        ret = i2c_read_from(AHT30_ADDR, buf, 6, true, 500);
+        if (ret >= 6 && (buf[0] & 0x80)) {
+            break;  /* idle -> fresh data ready */
+        }
+    }
     if (ret < 6) {
         return -2;  /* Not enough data received */
     }
-
-    /* Check status byte bit7: 0=busy, 1=idle (data ready) */
     if ((buf[0] & 0x80) == 0) {
-        return -3;  /* Sensor still busy */
+        return -3;  /* Sensor still busy after timeout */
     }
 
     /* Parse raw data (20-bit results in upper bits) */

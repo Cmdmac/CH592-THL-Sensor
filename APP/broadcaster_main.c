@@ -15,6 +15,18 @@
 #include "aht30.h"
 #include "ltr303.h"
 
+/* THL: USB-CDC 日志所需的初始化函数（定义见 APP/usb.c，无独立头文件） */
+extern void InitUSBDevPara(void);
+extern void InitUSBDevice(void);
+extern void USB_IRQProcessHandler(void);   /* THL: 轮询处理 USB 枚举/数据请求 */
+
+/* THL: 防睡任务——USB-CDC 日志模式下 deep-sleep 会停 USB 时钟，PC 无法枚举。
+   用一个高频 TMOS 周期任务(周期 1 系统 tick ≈ 625us)让"下次事件"永远 <
+   SLEEP_RTC_MIN_TIME(1ms)，于是 HAL 的 CH59x_LowPower 会 return 2 不睡眠。
+   全程在 APP 层实现，不修改 HAL 代码。 */
+#define THL_KEEPALIVE_EVT   0x0001
+static tmosTaskID thl_keepalive_TaskID;
+
 __attribute__((aligned(4))) uint32_t MEM_BUF[BLE_MEMHEAP_SIZE / 4];
 
 #if (defined(BLE_MAC)) && (BLE_MAC == TRUE)
@@ -31,7 +43,24 @@ void Main_Circulation(void)
 {
     while (1) {
         TMOS_SystemProcess();
+        #if defined(THL_USB_LOG)
+        USB_IRQProcessHandler();   /* 处理 PC 发来的 USB 枚举/数据请求（必须被主循环轮询） */
+        #endif
     }
+}
+
+/*********************************************************************
+ * @fn      thl_keepalive_ProcessEvent
+ *
+ * @brief   THL: 防睡任务——高频空操作，仅用于阻止 MCU 进入 deep-sleep，
+ *          使 USB CDC 设备在 PC 枚举期间持续在线。不修改 HAL。
+ *********************************************************************/
+static uint16_t thl_keepalive_ProcessEvent(uint8_t task_id, uint16_t events)
+{
+    if (events & THL_KEEPALIVE_EVT) {
+        return (events ^ THL_KEEPALIVE_EVT);   /* 空操作，仅维持 MCU 唤醒 */
+    }
+    return 0;
 }
 
 /*********************************************************************
@@ -43,6 +72,9 @@ int main(void)
         PWR_DCDCCfg(ENABLE);
     #endif
     SetSysClock(CLK_SOURCE_PLL_60MHz);
+
+    // ---- THL: USB CDC 设备初始化移到 BLE/HAL 初始化之后（见 main 末尾），
+    //         避免被 BLE 初始化流程冲掉 USB 外设状态，保证 PC 枚举时设备稳定在线。----
 
     // ---- 可选：调试串口（定义 THL_DEBUG 时启用，方便首次抓 log）----
     #if defined(THL_DEBUG)
@@ -66,10 +98,24 @@ int main(void)
     aht30_init();   // AHT30 温湿度（I2C 0x38）
     ltr303_init(LTR303_GAIN_1X, LTR303_INTEG_100MS);  // LTR-303 光照（I2C 0x29）
 
-    PRINT("\r\nCH592F THL-Sensor (BTHome) started\r\n");
-
     // ---- 启动 BTHome 广播任务 ----
     Broadcaster_Init();
+
+    // ---- THL: 启动 USB CDC 设备 + 防睡任务（必须在 BLE/HAL 初始化之后）----
+    //   1) InitUSB* 放到最后，避免被 BLE 初始化流程冲掉 USB 外设状态；
+    //   2) 防睡任务周期 1 系统 tick(≈625us) < 1ms 睡眠阈值，使 HAL 的
+    //      CH59x_LowPower 直接 return 2 不睡眠，USB CDC 持续在线（不修改 HAL）；
+    //   3) USB_IRQProcessHandler 已在 Main_Circulation 内轮询调用，负责应答 PC 枚举。
+    //   关闭 USB 日志(删 #define THL_USB_LOG)即整条链路不生效、MCU 恢复按 HAL_SLEEP 睡眠。
+    #if defined(THL_USB_LOG)
+        InitUSBDevPara();
+        InitUSBDevice();
+        PFIC_EnableIRQ(USB_IRQn);
+        thl_keepalive_TaskID = TMOS_ProcessEventRegister(thl_keepalive_ProcessEvent);
+        tmos_start_reload_task(thl_keepalive_TaskID, THL_KEEPALIVE_EVT, 1);
+    #endif
+
+    PRINT("\r\nCH592F THL-Sensor (BTHome) started\r\n");
 
     Main_Circulation();
 }

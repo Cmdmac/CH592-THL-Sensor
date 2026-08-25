@@ -76,6 +76,13 @@ struct i2c_slave_cb {
 void i2c_app_init(uint8_t address);
 
 /**
+ * @brief   Probe whether a slave ACKs its 7-bit address (no data transferred).
+ * @param   address  I2C slave 7-bit address.
+ * @return  0 if the slave ACKs, -1 otherwise.
+ */
+int i2c_probe(uint8_t addr_7bit);
+
+/**
  * @brief   I2C slave user callback function regiester.
  * 
  * @param cb    Pointer to user callback function.
