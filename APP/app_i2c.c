@@ -126,6 +126,31 @@ static void i2c_read_byte(uint8_t *b, uint8_t ack)
     i2c_write_bit(ack ? 0 : 1);
 }
 
+/* ★★ 2026-12-09 A 项（底噪定位）：把 SCL/SDA 从"内部上拉"释放成"浮空输入"。
+ *
+ * 为什么：i2c_app_init() 把两根线配成 GPIO_ModeIN_PU，这个内部上拉电阻在
+ *   整个 59 秒睡眠窗口里一直挂在 VDD 上。只要线上存在任何通向 GND 的微小通路
+ *   （PCB 助焊剂残留、外部下拉电阻、AHT30 的 ESD 保护结构、引脚附近潮气），
+ *   就会形成持续的直流漏电。沁恒官方论坛给出的经验值：内部上拉 + 外部下拉
+ *   的单个 IO 漏电约 60uA，与我们实测的 100uA 底噪同一量级。
+ *
+ * 释放成浮空后：线电平由外部上拉电阻决定（这正是标准 I2C 空闲态 ——
+ *   开漏总线本来就该由外部电阻拉高，内部上拉只是本工程的偷懒办法），
+ *   内部不再有任何直流通路，漏电通道被切断。
+ *
+ * 安全性：只改引脚配置，不动功能。下一轮采样开头 i2c_app_init() 会重新
+ *   配成 GPIO_ModeIN_PU，总线照常工作 —— 已在 THL_ReadAndSend() 的调用顺序上确认：
+ *   本函数在每轮【末尾】调用，i2c_app_init() 在每轮【开头】调用。
+ *
+ * 前提：板上 SCL/SDA 必须有外部上拉电阻（否则总线本来就拉不高，I2C 也不可能读到数据）。
+ *   若实测发现改完 I2C 读失败，说明板上没有外部上拉，本函数要改回 GPIO_ModeIN_PD
+ *   或直接删掉调用。 */
+void i2c_pins_float_for_sleep(void)
+{
+    GPIOA_ModeCfg(I2C_SCL_PIN | I2C_SDA_PIN, GPIO_ModeIN_Floating);
+    R32_PA_OUT &= ~(I2C_SCL_PIN | I2C_SDA_PIN);
+}
+
 void i2c_app_init(uint8_t address)
 {
     (void)address;

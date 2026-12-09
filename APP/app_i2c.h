@@ -83,6 +83,20 @@ void i2c_app_init(uint8_t address);
 int i2c_probe(uint8_t addr_7bit);
 
 /**
+ * @brief   Release SCL/SDA from the internal pull-up to floating input.
+ *
+ * 用途：每轮采样做完 I2C 事务、准备进睡眠窗口之前调用一次。
+ * 内部上拉电阻在睡眠期间会一直挂在 VDD 上，只要线上存在任何通向 GND 的
+ * 微小通路（PCB 助焊剂残留、外部下拉、器件 ESD 结构），就会变成持续的
+ * 几十 uA 漏电。释放成浮空后，线的电平由外部上拉电阻决定（标准 I2C 空闲态），
+ * 内部不再有任何直流通路。
+ *
+ * 注意：本函数【只改引脚配置】，不改变 I2C 功能 —— 下一轮采样开头
+ *       i2c_app_init() 会把两根线重新配成 GPIO_ModeIN_PU，总线照常工作。
+ */
+void i2c_pins_float_for_sleep(void);
+
+/**
  * @brief   I2C slave user callback function regiester.
  * 
  * @param cb    Pointer to user callback function.
