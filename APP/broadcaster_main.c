@@ -144,11 +144,30 @@ void Main_Circulation(void)
  *********************************************************************/
 int main(void)
 {
+    /* DCDC 使能：电池供电必须用 DCDC（LDO 效率低、发射期电流更大）。
+       2026-12-09 曾用 THL_NO_DCDC 做对照，实测关掉后静置电流无变化 → DCDC 已排除，
+       故此处恢复为无条件启用（宏保留但默认关闭，仅作历史记录）。 */
     #if (defined(DCDC_ENABLE)) && (DCDC_ENABLE == TRUE)
         PWR_DCDCCfg(ENABLE);
     #endif
     SetSysClock(CLK_SOURCE_PLL_60MHz);
     boot_mark(1);          /* 1 下：时钟 + DCDC 就绪 */
+
+#if defined(THL_SLEEP_ONLY)
+    /* ★★★ 裸睡对照固件（2026-12-09，底噪定位，宏见 CH592SFR.h）
+       与正式固件的唯一差别：不初始化 BLE / 不初始化 I2C 与传感器 / 不广播，只做 Sleep。
+       因此这里测到的电流 = 本芯片 + 本板在"软件完全不干活"时的极限底噪。
+         ≤5uA  => 芯片睡眠正常，300uA 是应用层（BLE 周期唤醒等）造成；
+         ~300uA => 与软件无关，是纯硬件静耗，转查板上其他常供电器件与 PCB。
+       打开期间设备不广播，HA 会掉线，这是预期的；只读电流表。 */
+    HAL_SleepInit();                                          /* 打开 RTC 触发唤醒 */
+    GPIOA_ModeCfg(GPIO_Pin_9, GPIO_ModeIN_Floating);           /* PA9 浮空：LED 不驱动 */
+    GPIOA_ModeCfg(GPIO_Pin_14 | GPIO_Pin_15, GPIO_ModeIN_PU);  /* I2C 空闲态：输入上拉 */
+    while (1) {
+        RTCTigFlag = 0;
+        CH59x_LowPower((uint32_t)(RTC_GetCycle32k() + 32768u)); /* 约 1s 后醒来，立刻再睡 */
+    }
+#endif
 
     // ---- THL: USB CDC 设备初始化移到 BLE/HAL 初始化之后（见 main 末尾），
     //         避免被 BLE 初始化流程冲掉 USB 外设状态，保证 PC 枚举时设备稳定在线。----

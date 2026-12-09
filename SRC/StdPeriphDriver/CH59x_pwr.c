@@ -297,6 +297,10 @@ void LowPower_Sleep(uint16_t rm)
     GetMACAddress(MacAddr);
 
     x32Mpw = R8_XT32M_TUNE;
+    /* ★ 2026-12-09 底噪实验记录（已回退为原厂 0x03，勿再重复试）
+       曾把本行改为 0x01（HSE 驱动 150% -> 100%），实测静置电流【完全不变，仍 300uA】。
+       结论：睡眠期间 HSE 本来就是关闭的，改它的驱动档位没有任何作用，
+             300uA 与该寄存器无关。已还原 0x03。 */
     x32Mpw = (x32Mpw & 0xfc) | 0x03; // 150%额定电流
 
     sys_safe_access_enable();
