@@ -61,22 +61,27 @@
  */
 #define SAMPLE_MS          60000   // 采样间隔：60s（CR2032 供电；原 10s）
 #define ADV_FAST_MS        800     // 低功耗模式的单次突发窗口：800ms（30ms 间隔下约 26 包）
-#define ADV_CONT_MS        400     // 开窗时长：400ms（30ms 间隔下约 13 包）
-/* ★★ 2026-12-09 换 CR2032 后的功耗档位（原 9500=95% → 3000=30% → 1000=10% → 现 400）
-   配合 SAMPLE_MS 60s，占空比 = 400/60000 = 0.67%。
+#define ADV_CONT_MS        1000    // 开窗时长：1000ms（30ms 间隔下约 33 包）
+/* ★★ 2026-12-09 换 CR2032 后的功耗档位（原 9500=95% → 3000=30% → 1000=10% → 400 → 现 1000）
+   配合 SAMPLE_MS 60s，占空比 = 1000/60000 = 1.67%。
+   为什么从 400ms 回到 1000ms：0.67% 占空比偏低，实测出现过 HA 里掉线（"不可用"）的情况。
+   1000ms 窗口约发 33 包，接收端（HA 主机蓝牙 / ESPHome 代理）的扫描窗口几乎不可能整轮错过，
+   换来的是多约 4µA 的射频开销 —— 这是"可靠性优先"的选择，别再为了几个 µA 压回去。
    电流分摊（估）：
-     射频  13 包 × 1.5ms / 60s × 8mA ≈ 2.6µA
+     射频  33 包 × 1.5ms / 60s × 8mA ≈ 6.6µA
      MCU   忙等约 120ms / 60s × 2.5mA ≈ 5µA
      睡眠  ≈ 2µA
-     合计  ≈ 10µA  → CR2032(200mAh 可用) 理论约 800 天，实际受自放电与脉冲损耗限制
-   为什么保留 30ms 的包密度：400ms 窗口内仍能发 13 包，HA/代理的扫描窗口不易整轮错过；
+     合计  ≈ 14µA  → CR2032(200mAh 可用) 理论约 500+ 天，实际受自放电与脉冲损耗限制
+   为什么保留 30ms 的包密度：1000ms 窗口内能发 33 包，HA/代理的扫描窗口不易整轮错过；
    把间隔拉大到 100ms 只能省 1~2µA，却显著降低命中率，不划算。
-   约束：400ms 窗口必须 < SAMPLE_MS，否则没有"广播关闭"的空档来更新载荷。 */
+   约束：1000ms 窗口必须 < SAMPLE_MS，否则没有"广播关闭"的空档来更新载荷。 */
 /* ★ 2026-12-09 S1：突发连发间隔 300ms -> 30ms（480 -> 48 tick）。
    动机：800ms 窗口在 300ms 间隔下只能发 2~3 包，接收端（HA 主机蓝牙/代理）的扫描窗口
         很容易整轮错过 —— 这正是"低功耗档在 HA 里掉线"的直接原因，而不是广播逻辑坏了。
    效果：同样 800ms 窗口能发约 26 包，命中率提升约 8 倍，而【占空比一点没变】。
          所以这一步不是省电，是给后面压缩窗口（S2）铺路：窗口越短，越依赖高的包密度。
+   ★ 后续：S2 把窗口压到 400ms 后，HA 仍偶发"不可用"，故窗口已回退到 1000ms（见上），
+     30ms 的包密度保留 —— 它是可靠性底线，跟窗口大小无关。
    约束：BLE 规范最小广播间隔 20ms；48 tick = 30ms，合法且留有余量。
          不要再往 20ms 以下压，协议栈会拒。 */
 #define ADV_INT_SHORT_TICKS 48     // 625us*48 = 30ms
@@ -225,6 +230,23 @@ static uint8_t g_packet_id = 0;
    主循环一定显示慢闪 —— 这样"慢闪"就明确代表"广播还没起来"。 */
 volatile uint8_t g_gap_adv_state = 0xFF;
 
+/* ★★ 广播健康自愈（2026-12-09）★★
+   问题现象：设备放着不动，几小时后 HA 里变 unavailable；手动断电再上电立刻恢复。
+   "断电重启能恢复"说明射频、天线、供电都正常 —— 是【协议栈广播状态卡死】。
+   成因：THL_ReadAndSend() 里用 GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, TRUE)
+        每轮重新点火，但返回值一律没检查。GAPRole 内部维护着一个"使能标志"，
+        若某次 FALSE（BC_EVT_STOP_ADV）或 TRUE 因协议栈忙而未真正生效，
+        标志与实际状态就会不一致 —— 之后再设同一个值会被判定"无变化"而静默忽略，
+        广播永久停在关闭态，直到复位。CR2032 上这更易发生（电压低、时序裕度小）。
+   对策：用状态回调做闭环确认。每轮采样开头检查【上一轮】是否真的进过 ADVERTISING，
+        连续 ADV_HEALTH_MAX_MISS 轮没有 -> 软复位，效果等同手动断电重启。
+        阈值 2 轮 = 2 分钟，明显小于 HA 的 5 分钟不可用阈值，可保证 HA 侧不断档。 */
+#define ADV_HEALTH_MAX_MISS   2
+
+static uint8_t s_adv_health_miss = 0;        /* 连续未确认轮数 */
+static volatile uint8_t s_adv_confirmed = 1; /* 本轮是否确认进过 ADVERTISING。
+                                                初值 1：首次采样前还没广播过，不能算失败。 */
+
 /*********************************************************************
  * LOCAL FUNCTIONS
  */
@@ -236,6 +258,42 @@ static void adv_set_interval(uint16_t ticks)
 {
     GAP_SetParamValue(TGAP_DISC_ADV_INT_MIN, ticks);
     GAP_SetParamValue(TGAP_DISC_ADV_INT_MAX, ticks);
+}
+
+/* 开广播，并【检查写入是否真的被协议栈接受】。
+ * 返回 1 = 参数已接受；0 = 被拒绝（协议栈忙 / 当前状态不允许）。
+ *
+ * ★★★ 2026-12-09 补上的漏洞：此前所有 GAPRole_SetParameter 的返回值一律没检查。
+ *   后果：一旦某次 ADVERT_ENABLED 写入被静默丢弃，gapRole 内部的"使能标志"
+ *         与实际射频状态就会不一致；之后再写同一个值，会被判成"无变化"而直接忽略，
+ *         广播于是永久停在关闭态 —— 只有复位才能恢复。
+ *         这正是"放久了 HA 变不可用、手动断电重启又好了"的机制之一。
+ *   本函数做两道确认：
+ *     ① 检查 SetParameter 的返回值；
+ *     ② 读回 GAPROLE_ADVERT_ENABLED（gapRole 内部值是同步写入的，可立即读）。
+ *   注意：这里只确认"参数被接受"，不确认"射频真的发出去了"；
+ *         后者由 Broadcaster_StateNotificationCB 的 GAPROLE_ADVERTISING 状态闭环确认。
+ */
+static uint8_t adv_enable_checked(void)
+{
+    uint8_t   adv = TRUE;
+    uint8_t   rb  = FALSE;
+    bStatus_t st;
+
+    st = GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv), &adv);
+    if (st != SUCCESS) {
+        PRINT("ADVERT_ENABLED set fail: 0x%02X\r\n", st);
+        return 0;
+    }
+
+    if (GAPRole_GetParameter(GAPROLE_ADVERT_ENABLED, &rb) == SUCCESS) {
+        if (rb != TRUE) {
+            PRINT("ADVERT_ENABLED readback != TRUE\r\n");
+            return 0;
+        }
+    }
+    /* 读不出来就不判失败，避免把"不支持读取"误判成故障而频繁复位 */
+    return 1;
 }
 
 /*********************************************************************
@@ -269,6 +327,20 @@ static void THL_ReadAndSend(uint16_t fast_ms)
 #endif
     uint8_t  bat;
     int      ret;
+
+    /* ★ 广播健康自愈（见文件上方 ADV_HEALTH_MAX_MISS 说明）：
+       先结算【上一轮】的广播是否真的起来过，再干本轮的活。
+       s_adv_confirmed 由 Broadcaster_StateNotificationCB() 在进入
+       GAPROLE_ADVERTISING 时置 1；这里读后清零，用来判定下一轮。
+       连续 2 轮（约 2 分钟）都没进过 ADVERTISING，说明状态机已卡死，
+       软复位整机 —— 与用户手动断电重启等效，但不需要人动手。 */
+    if (s_adv_confirmed) {
+        s_adv_confirmed = 0;      /* 清零，等本轮开播后由回调重新置 1 */
+        s_adv_health_miss = 0;
+    } else if (++s_adv_health_miss >= ADV_HEALTH_MAX_MISS) {
+        PRINT("ADV health: stuck %d rounds -> soft reset\r\n", s_adv_health_miss);
+        SYS_ResetExecute();       /* 不返回 */
+    }
 
     // 1) 重新初始化 I2C 主机（深睡唤醒后外设可能复位，热更新最稳妥）
     i2c_app_init(0x00);
@@ -396,13 +468,12 @@ static void THL_ReadAndSend(uint16_t fast_ms)
     //    ★ 由 THL_ADV_LOWPOWER 独立控制，【不再】挂在 THL_USB_LOG 上——
     //      否则"关日志"会顺带把广播从持续变成 8% 占空比，一次改动动两个变量，
     //      排查结论直接失效（这是踩过的坑，见 CH592SFR.h 中该宏的说明）。
-    //    ★ 无宏（当前）= 分段广播：每轮开 ADV_CONT_MS(400ms)、其余时间关射频。
+    //    ★ 无宏（当前）= 分段广播：每轮开 ADV_CONT_MS(1000ms)、其余时间关射频。
     //      那段关闭窗口有两个作用：① 省电（主要）② 给下一轮"更新载荷"留空（见上一步）。
 #if defined(THL_ADV_LOWPOWER)
     /* 低功耗模式：本次只广播 fast_ms，到时由 BC_EVT_STOP_ADV 关射频 */
-    {
-        uint8_t adv = TRUE;
-        GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv), &adv);
+    if (!adv_enable_checked()) {
+        s_adv_health_miss++;      /* 写入被拒：计入健康失败，由下一轮决定是否复位 */
     }
     tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);
     tmos_start_task(Broadcaster_TaskID, BC_EVT_STOP_ADV,
@@ -413,10 +484,11 @@ static void THL_ReadAndSend(uint16_t fast_ms)
        关闭窗口 —— 该窗口既保证下一轮"更新载荷"时广播是关的，也是唯一的省电来源。
        ★ 这里必须【无条件】使能，不能写成"只在掉出 ADVERTISING 时才使能"：
          因为每轮结束 BC_EVT_STOP_ADV 都会主动把广播关掉，若只在异常时才使能，
-         广播会永久停在关闭状态（或者首次之后再也不更新）。 */
-    {
-        uint8_t adv = TRUE;
-        GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv), &adv);
+         广播会永久停在关闭状态（或者首次之后再也不更新）。
+       ★ 2026-12-09：使能改为 adv_enable_checked()，会检查返回值并读回确认。
+         写入一旦被协议栈丢弃，就在这里当场发现，不再依赖"下一轮才发现"。 */
+    if (!adv_enable_checked()) {
+        s_adv_health_miss++;      /* 写入被拒：计入健康失败，由下一轮决定是否复位 */
     }
     tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);
     tmos_start_task(Broadcaster_TaskID, BC_EVT_STOP_ADV,
@@ -553,6 +625,8 @@ static void Broadcaster_StateNotificationCB(gapRole_States_t newState)
             PRINT("Initialized..\n");
             break;
         case GAPROLE_ADVERTISING:
+            /* ★ 闭环确认：广播真的起来了，刷新健康标志（供下一轮 THL_ReadAndSend 结算） */
+            s_adv_confirmed = 1;
             PRINT("Advertising..\n");
             break;
         case GAPROLE_WAITING:

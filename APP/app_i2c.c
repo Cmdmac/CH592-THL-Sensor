@@ -25,6 +25,22 @@
  * comfortable standard-mode (~100 kHz) bit rate on a 60 MHz core. */
 #define I2C_DELAY()   do { volatile uint32_t _c = 600; while (_c--) { __asm__ volatile ("nop"); } } while (0)
 
+/* 单次 SCL 释放后的等待上限（单位：I2C_DELAY 次数，约 40us/次）。
+ * ★ 2026-12-09 修正：原值 6000，按 40us/次算，单次 SCL 拉高失败最多等 240ms。
+ *   一次 aht30_read() 最坏要经历约 690 个 SCL 上升沿（触发命令 30 + 10 次读 × 66），
+ *   若全部超时就是 690 × 240ms ≈ 165 秒（2.8 分钟）的【纯阻塞】。
+ *   这段时间 TMOS_SystemProcess() 一次都不跑，BLE 协议栈得不到调度，广播随之停摆；
+ *   而 Home Assistant 判定设备不可用的是 5 分钟无广播
+ *   （components/bluetooth/const.py: UNAVAILABLE_TRACK_SECONDS = 60*5），
+ *   两者量级重叠 —— 正好表现为"放久了就 unavailable、断电重启又恢复"。
+ *   电池（尤其 CR2032，内阻 35~100Ω）带载后 VDD 下降、上拉变弱，
+ *   SCL 上升沿变慢，最容易触发这条超时链；断电后负载撤销、电压回升，于是又能工作。
+ *
+ *   正常 I2C（100kHz、上拉 4.7k/10k）SCL 上升沿在 10us 内完成，
+ *   100 次 = 约 4ms，已留 400 倍余量，同时能容忍较弱的电池供电上拉。
+ *   即使全部超时，最坏 690 × 4ms ≈ 2.8 秒，不再拖垮 BLE 调度。 */
+#define I2C_SCL_STRETCH_MAX   100
+
 /* ---- Open-drain emulation on GPIOA ----
  * Released line  -> pin = input with pull-up  -> driven HIGH by pull-up
  * Driven line    -> pin = output, OUT bit = 0  -> driven LOW
@@ -40,7 +56,7 @@ static void i2c_scl_high(void)
 {
     volatile uint16_t t = 0;
     R32_PA_DIR &= ~I2C_SCL_PIN;   /* release SCL -> pull-up pulls high */
-    while (!(R32_PA_PIN & I2C_SCL_PIN) && (t < 6000)) {
+    while (!(R32_PA_PIN & I2C_SCL_PIN) && (t < I2C_SCL_STRETCH_MAX)) {
         I2C_DELAY();
         t++;
     }
