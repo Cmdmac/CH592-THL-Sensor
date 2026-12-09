@@ -25,6 +25,8 @@
 typedef struct {
     float temperature;   /* Celsius */
     float humidity;      /* %RH */
+    uint8_t status;      /* 最后一次读到的状态字节（Bit7：1=忙/测量中，0=空闲数据可读；
+                            Bit4:3 为 1 时表示已校准，典型空闲值 0x18）。★ 诊断用 */
     bool  valid;
 } aht30_data_t;
 

@@ -2,6 +2,42 @@
 #include "usb.h"
 #include "CH59x_common.h"
 
+/*********************************************************************
+ * @fn      adc_conv_timeout
+ * @brief   ★ 带超时的单次 ADC 转换（替代 SDK 的 ADC_ExcutSingleConver）
+ *
+ * 为什么必须自己包一层：
+ *   SDK 的 ADC_ExcutSingleConver()（SRC/StdPeriphDriver/CH59x_adc.c:161）实现是
+ *       R8_ADC_CONVERT |= RB_ADC_START;
+ *       while(R8_ADC_CONVERT & RB_ADC_START);   // ← 没有超时
+ *       return (R16_ADC_DATA & RB_ADC_DATA);
+ *   只要 ADC 因任何原因不置位完成标志（供电跌落、基准未稳定、通道配置异常），
+ *   CPU 就永久卡在这个 while —— 主循环冻结、TMOS 停摆、广播随之停掉。
+ *   而正式固件每次 getBatPercent() 要连调 11 次（3 空读 + 8 平均），每 10s 一轮，
+ *   命中概率不低，且现象与"固件没运行"完全一样，极难排查。
+ *
+ * 策略：超时后放弃本次转换，返回上一次的有效值（首次则返回 0），
+ *       宁可电量显示暂时不准，也绝不让主循环卡死。
+ *********************************************************************/
+#define ADC_CONV_TIMEOUT_LOOPS   200000UL   /* @60MHz 约 10ms，远大于单次转换时间 */
+
+static uint16_t s_last_adc_raw = 0;   /* 最近一次有效转换值，超时时兜底 */
+
+static uint16_t adc_conv_timeout(void)
+{
+    uint32_t guard = 0;
+
+    R8_ADC_CONVERT |= RB_ADC_START;
+    while (R8_ADC_CONVERT & RB_ADC_START) {
+        if (++guard > ADC_CONV_TIMEOUT_LOOPS) {
+            /* 超时：放弃本次，返回上次有效值，保证调用方永远能继续往下走 */
+            return s_last_adc_raw;
+        }
+    }
+    s_last_adc_raw = (uint16_t)(R16_ADC_DATA & RB_ADC_DATA);
+    return s_last_adc_raw;
+}
+
 // 获取内置测量的真实电池毫伏数 (mV)
 uint16_t getInternalBatVoltage_mV() {
     // 1. 初始化内部电池采样模块
@@ -15,14 +51,14 @@ uint16_t getInternalBatVoltage_mV() {
     signed short calib_val = ADC_DataCalib_Rough();
 
     // 4. 空读 3 次，彻底排空内部通道切换残留的杂波
-    ADC_ExcutSingleConver();
-    ADC_ExcutSingleConver();
-    ADC_ExcutSingleConver();
+    adc_conv_timeout();
+    adc_conv_timeout();
+    adc_conv_timeout();
 
     // 5. 循环采样 8 次求平均，并加入防下溢出保护
     uint32_t sum = 0;
     for(int i = 0; i < 8; i++) {
-        uint16_t raw = ADC_ExcutSingleConver();
+        uint16_t raw = adc_conv_timeout();
         
         // 强制转换为带符号的 32 位进行计算，过滤掉负数，绝不允许出现 42亿 的溢出乱码
         int32_t real_val = (int32_t)raw + calib_val;
@@ -37,7 +73,16 @@ uint16_t getInternalBatVoltage_mV() {
     // CH592 内部量程：1.05V基准 * 4 (内部衰减倍数) = 4200mV
     // 此时不再需要乘以 1.5 的外部硬件分压补偿，直接一步到位！
     uint32_t voltage_mv = ((uint32_t)adcValue * 4200) / 4096;
-    
+
+    /* ★ 2026-12-09：测完立刻关掉 ADC 模拟电源。
+       ADC_InterBATSampInit()（SDK）里是
+           R8_ADC_CFG = RB_ADC_POWER_ON | RB_ADC_BUF_EN | (0 << 4);
+       只负责上电、没有任何关闭动作。本函数每 10s 被调用一次，于是两次采样之间
+       ADC 模拟块 + 输入缓冲一直通着电，这份电流会一直带到睡眠期间。
+       它是"睡眠电流 900uA"（芯片 Sleep 规格仅 0.8~2.5uA）的主要嫌疑之一。
+       下次采样时 ADC_InterBATSampInit() 会重新上电，故此处断电不影响功能。 */
+    ADC_DisablePower();   /* R8_ADC_CFG &= ~RB_ADC_POWER_ON */
+
     return voltage_mv;
 }
 
@@ -57,13 +102,13 @@ uint16_t getADCValue() {
     // 4. 选择通道 3 (PA13 / AIN3)
     ADC_ChannelCfg(3);
     signed short RoughCalib_Value = ADC_DataCalib_Rough(); 
-    ADC_ExcutSingleConver(); 
-    ADC_ExcutSingleConver(); 
-    ADC_ExcutSingleConver();
+    adc_conv_timeout(); 
+    adc_conv_timeout(); 
+    adc_conv_timeout();
 
     uint32_t sum = 0;
     for(int i = 0; i < 8; i++) {
-        uint16_t raw = ADC_ExcutSingleConver();
+        uint16_t raw = adc_conv_timeout();
         
         // 【核心补丁2】：彻底修复 C 语言无符号整数下溢出 Bug！
         // 强制转换为带符号的 32 位进行计算，过滤掉负数，绝不允许出现 42亿 的溢出乱码
@@ -108,7 +153,9 @@ uint8_t getBatPercent(void) {
     }
     
     #ifdef DEBUG
-        USB_Log("adc_raw=%d, vol_mv=%d, percent=%d\n", adc_raw, voltage_mv, battery_pct);
+        /* 注意：adc_raw 在上面的内部 BAT 方案里已被注释掉（该方案直接取 VDD 毫伏），
+           这里若引用它会编译报错，故只打印电压与百分比。 */
+        USB_Log("vol_mv=%d, percent=%d\n", voltage_mv, battery_pct);
     #endif
 
     return battery_pct;

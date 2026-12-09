@@ -360,9 +360,9 @@
 	"flashConfig": {
 		"mcutype": "CH59x",
 		"address": "0x00000000",
-		"target_path": "obj/THL_BTHome.hex",
-		"clkSpeed": "High",
-		"debug_interface_mode": "1-wire serial",
+		"target_path": "obj/THL-Sensor.hex",
+		"clkSpeed": "Low",
+		"debug_interface_mode": "",
 		"erase": true,
 		"program": true,
 		"verify": true,

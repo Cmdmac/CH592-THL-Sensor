@@ -4,18 +4,48 @@
  * Version            : V2.0
  * Date               : 2026/08/17
  * Description        : BTHome v2 广播应用
- *                      周期读取 AHT30(温湿度) + LTR-303(光照)，编码为 BTHome v2
+ *                      周期读取 AHT30(温湿度) + 电池电量，编码为 BTHome v2
  *                      服务数据并通过 BLE 非连接广播发出，供 Home Assistant 接收。
+ *                      本板未焊 LTR303 → 默认不发 illuminance（见 THL_HAS_LIGHT）。
  *********************************************************************************
- * BTHome v2 广播载荷布局 (advertData)：
- *   Flags (3B)
+ * BTHome v2 广播载荷布局（THL_HAS_LIGHT = 0，本板默认）：
+ *
+ * 【advertData】共 30B（上限 31B，余 1B）
+ *   Flags (3B)                                                          [0..2]
  *   BTHome Service Data:
- *     长度(1B) 0x16(类型) UUID=0xFCD2(2B) 标志=0x40(无加密,v2)
- *     object 0x00 packet id     (1B)
- *     object 0x01 battery        (1B, %)
- *     object 0x02 temperature    (2B, int16, 0.01 °C)
- *     object 0x03 humidity       (2B, uint16, 0.01 %)
- *     object 0x04 illuminance    (3B, uint24, 1 lx)
+ *     长度(1B)=0x0E 0x16(类型) UUID=0xFCD2(2B) 标志=0x40(无加密,v2)      [3..7]
+ *     object 0x00 packet id     (1B)                                    [8..9]
+ *     object 0x01 battery        (1B, %)                                [10..11]
+ *     object 0x02 temperature    (2B, int16, 0.01 °C)                   [12..14]
+ *     object 0x03 humidity       (2B, uint16, 0.01 %)                   [15..17]
+ *   Complete Local Name "THL-Sensor" (12B)                              [18..29]
+ *
+ *   THL_HAS_LIGHT = 1 时（带照度的板子）：多一个 object 0x05 illuminance (4B)，
+ *   总长 31B，名字自动退化为 Shortened Local Name "THL-Sen" (9B)。
+ *
+ * 【scanRspData】共 15B —— 完整名 + 发射功率，经 SCAN_RSP 发出
+ *     Complete Local Name "THL-Sensor" (12B) + Tx Power (3B)
+ *
+ * ★★★ 两条硬约束，都已实测踩过，不要再试 ★★★
+ *
+ * ① Flags 段绝对不能删。
+ *    曾为在 adv_data 里塞下完整名而删掉 Flags(3B)（31-3+3=31 正好）。
+ *    结果：整包被静默过滤，现象是「完全看不到广播」——不是名字不对，是设备消失。
+ *    Flags 是广播包的有效性标识，主机/扫描器普遍依赖它。
+ *
+ * ② 广播类型不能改成 ADV_SCAN_IND(0x02)。
+ *    曾为让 scanRspData 生效而把 NONCONN_IND 改成 SCAN_IND。
+ *    结果：同样完全看不到广播，且无任何错误日志。
+ *    原因：GAPRole_Broadcaster 角色实现位于闭源的 libCH59xBLE.a，
+ *          它只按 Broadcaster 语义（不可连接、不可扫描）工作，不接受 SCAN_IND。
+ *    → 与官方 EVT/EXAM/BLE/Broadcaster 保持一致：只用 NONCONN_IND。
+ *
+ * 三者叠加的后果：adv_data 只有 31B。带照度时 Flags 3 + 服务数据 19 = 22，
+ * 只剩 9B 只够 7 字符短名；本板去掉照度后服务数据是 15B，才腾出 12B 放完整名。
+ *
+ * ★ 31B 是硬上限：以后要新增 BTHome 对象，必须先腾出等长空间，
+ *   否则会超限被协议栈截断 —— 表现为服务数据或设备名整段消失。
+ * ★ object id 必须按升序排列；照度是 0x05，0x04 是压力（踩过，见下方注释）。
  *******************************************************************************/
 
 #include "CONFIG.h"
@@ -30,15 +60,26 @@
  * 周期采样 / 突发参数 (1 TMOS tick = 625us)
  */
 #define SAMPLE_MS          10000   // 采样间隔：10s（温湿度/光照变化慢，10s 足够）
-#define ADV_FAST_MS        800     // 单次突发窗口：800ms（约 3 包，代理稳收）
-#define ADV_INT_SHORT_TICKS 480    // 突发连发间隔：625us*480 = 300ms
+#define ADV_FAST_MS        800     // 低功耗模式的单次突发窗口：800ms（30ms 间隔下约 26 包）
+#define ADV_CONT_MS        1000    // S2 第二档：1s 开窗 / 9s 关射频，占空比 10%（原 9500=95% → 3000=30%）
+/* ★ 2026-12-09 S1：突发连发间隔 300ms -> 30ms（480 -> 48 tick）。
+   动机：800ms 窗口在 300ms 间隔下只能发 2~3 包，接收端（HA 主机蓝牙/代理）的扫描窗口
+        很容易整轮错过 —— 这正是"低功耗档在 HA 里掉线"的直接原因，而不是广播逻辑坏了。
+   效果：同样 800ms 窗口能发约 26 包，命中率提升约 8 倍，而【占空比一点没变】。
+         所以这一步不是省电，是给后面压缩窗口（S2）铺路：窗口越短，越依赖高的包密度。
+   约束：BLE 规范最小广播间隔 20ms；48 tick = 30ms，合法且留有余量。
+         不要再往 20ms 以下压，协议栈会拒。 */
+#define ADV_INT_SHORT_TICKS 48     // 625us*48 = 30ms
 
 /*********************************************************************
  * LOCAL VARIABLES
  */
 static uint8_t Broadcaster_TaskID;
 
-// GAP - SCAN RSP data (max 31 bytes)：完整设备名 + 发射功率
+// GAP - SCAN RSP data (max 31 bytes)：完整设备名 + 发射功率 —— 共 15B
+// ★ 当前广播类型是 ADV_NONCONN_IND(0x03)，主机不发 SCAN_REQ，本段
+//   【不会上射频】，nRF Connect 里看不到这里的完整名（这是硬约束，见文件头① ②）。
+//   保留本数组只为将来改用 BLE5 扩展广播、或厂商角色支持可扫描广播时能直接生效。
 static uint8_t scanRspData[] = {
     // complete local name "THL-Sensor"
     0x0B,                                 // length
@@ -58,16 +99,46 @@ static uint8_t scanRspData[] = {
     GAP_ADTYPE_POWER_LEVEL, 0 // 0 dBm
 };
 
-// GAP - Advertisement data (max 31 bytes)
-// BTHome v2 服务数据：对象按 object id 升序排列 (00 -> 01 -> 02 -> 03 -> 04)
-// 索引：[9]=packet id, [11]=battery, [13..14]=temperature,
-//       [16..17]=humidity, [19..21]=illuminance
+// GAP - Advertisement data (max 31 bytes) —— 无照度时 30B（余 1B），带照度时 31B
+// BTHome v2 服务数据：对象按 object id 升序排列 (00 -> 01 -> 02 -> 03，带照度再加 05)
+// ★ Flags 段必须保留：曾尝试去掉 Flags(3B) 换取完整名，结果整包被扫描器过滤，
+//   表现为"完全看不到广播"。Flags 是广播包的"有效性标识"，缺了会被静默丢弃。
+// ★ 完整名走 scanRspData（配合 ADV_SCAN_IND 生效）；adv_data 里的名字长度
+//   随 BTHome 载荷自动变化（见下方 THL_HAS_LIGHT 说明）。
+// 字段偏移见下方 ADV_OFS_* 宏（改本数组必须同步，否则数据会写错位置）
+
+/* ★★ 本板硬件是否装了 LTR303（照度）★★
+   本板（THL-V1.1）实际只焊了 AHT30：I2C 扫描只返回 0x38，没有 0x29。
+   故默认 0 —— ① 不发 illuminance 对象；② 不去碰 LTR303（省掉每次采样
+   110ms 的积分等待，以及一条必然失败的 err 日志）。
+   去掉照度腾出 4 字节后，完整名 "THL-Sensor"(12B) 正好放得下，总长 30B。
+   换成带 LTR303 的板子时改成 1：服务数据回到 19B，名字自动退化为
+   短名 "THL-Sen"，总长仍是 31B（两套布局都有编译期断言兜底）。 */
+#ifndef THL_HAS_LIGHT
+#define THL_HAS_LIGHT   0
+#endif
+
+#if THL_HAS_LIGHT
+  #define BTHOME_PAYLOAD_LEN   14   /* packet id 2 + bat 2 + temp 3 + humi 3 + lux 4 */
+  #define ADV_NAME_TYPE        GAP_ADTYPE_LOCAL_NAME_SHORT
+  #define ADV_NAME_CHARS       'T','H','L','-','S','e','n'
+  #define ADV_NAME_AD_LEN      9    /* 1 len + 1 type + 7 字符 */
+#else
+  #define BTHOME_PAYLOAD_LEN   10   /* packet id 2 + bat 2 + temp 3 + humi 3 */
+  #define ADV_NAME_TYPE        GAP_ADTYPE_LOCAL_NAME_COMPLETE
+  #define ADV_NAME_CHARS       'T','H','L','-','S','e','n','s','o','r'
+  #define ADV_NAME_AD_LEN      12   /* 1 len + 1 type + 10 字符 */
+#endif
+
+/* 服务数据 AD 的长度字节值 = 1(type) + 2(UUID) + 1(标志) + 载荷 */
+#define SVC_DATA_AD_LEN     (4 + BTHOME_PAYLOAD_LEN)
+
 static uint8_t advertData[] = {
-    // ---- Flags ----
-    0x02, GAP_ADTYPE_FLAGS, 0x06,
+    // ---- Flags（★ 必须保留，见上方说明）----
+    0x02, GAP_ADTYPE_FLAGS, 0x06,   // bit1 通用可发现 + bit2 不支持 BR/EDR
 
     // ---- BTHome v2 服务数据 ----
-    0x12,                     // 长度 = 18 = 1(0x16)+2(UUID)+1(标志)+14(载荷)
+    SVC_DATA_AD_LEN,          // 14（无照度）/ 18（有照度）
     GAP_ADTYPE_SERVICE_DATA,  // 0x16
     0xD2, 0xFC,               // UUID = 0xFCD2 (BTHome v2, little-endian)
     0x40,                     // 标志 = 无加密 + 版本 2
@@ -84,12 +155,65 @@ static uint8_t advertData[] = {
     // 0x03 humidity (uint16, 0.01 %)
     0x03, 0x00, 0x00,
 
-    // 0x04 illuminance (uint24, 1 lx)
-    0x04, 0x00, 0x00, 0x00,
+#if THL_HAS_LIGHT
+    // 0x05 illuminance (uint24, 0.01 lx)  ★ 不是 0x04！
+    // 0x04 在 BTHome v2 里是 pressure(压力, uint24, 0.01 hPa)，
+    // 写成 0x04 会让 HA 凭空多出一个 0.00 hPa 的压力实体，而照度收不到。
+    0x05, 0x00, 0x00, 0x00,
+#endif
+
+    // ---- 设备名 ----
+    // 无照度：完整名 "THL-Sensor"（30B，还剩 1B 余量）
+    // 有照度：短名  "THL-Sen"    （31B，顶满）
+    (ADV_NAME_AD_LEN - 1), ADV_NAME_TYPE, ADV_NAME_CHARS,
 };
+
+/* ===== advertData 字段偏移（★ 唯一真相来源，运行期写值只用这些宏）=====
+   无照度布局（默认，总长 30B）：
+          [0]=0x02 Flags段长 [1]=0x01 [2]=0x06
+          [3]=0x0E 段长 [4]=0x16 [5..6]=UUID [7]=BTHome标志
+          [8]=0x00 obj  [9]=packet id 值
+          [10]=0x01 obj [11]=battery 值
+          [12]=0x02 obj [13..14]=temperature 值
+          [15]=0x03 obj [16..17]=humidity 值
+          [18]=0x0B 名字段长 [19]=0x09 完整名类型 [20..29]="THL-Sensor"
+   有照度时：服务数据多 4B（0x05 对象），名字段后移到 [22]，
+          段长 0x12（18），名字退化为 [22]=0x08 [23]=0x08 [24..30]="THL-Sen"。
+   注意：若去掉 Flags(3B)，以下偏移全部要 -3。 */
+#define ADV_OFS_PACKET_ID   (9)
+#define ADV_OFS_BATTERY     (11)
+#define ADV_OFS_TEMP        (13)
+#define ADV_OFS_HUMI        (16)
+#if THL_HAS_LIGHT
+  #define ADV_OFS_LUX       (19)
+  #define ADV_OFS_NAME      (22)
+#else
+  #define ADV_OFS_NAME      (18)
+#endif
+
+/* 编译期校验（任一不成立则编译报错，杜绝"静默写错位置"）：
+   1) 载荷不得超过 legacy adv 上限 31 字节（超了会被协议栈截断）
+   2) 对象区必须连续，中间不许有空隙：
+      无照度 → 湿度占 [16..17]，名字段必须紧接 [18]
+      有照度 → [18] 是 0x05 这个 id 字节，光照值从 [19] 开始
+   3) 名字段长度必须正好填到数组末尾（防止删/加对象后名字段长度没跟上）
+   4) 有照度时，光照值结束处必须紧接名字段 */
+typedef char adv_data_len_static_assert[(sizeof(advertData) <= B_MAX_ADV_LEN) ? 1 : -1];
+#if THL_HAS_LIGHT
+typedef char adv_ofs_consistency_assert[((ADV_OFS_HUMI + 3) == ADV_OFS_LUX) ? 1 : -1];
+typedef char adv_lux_ofs_assert[((ADV_OFS_LUX + 3) == ADV_OFS_NAME) ? 1 : -1];
+#else
+typedef char adv_ofs_consistency_assert[((ADV_OFS_HUMI + 2) == ADV_OFS_NAME) ? 1 : -1];
+#endif
+typedef char adv_name_len_assert[((ADV_OFS_NAME + ADV_NAME_AD_LEN) == sizeof(advertData)) ? 1 : -1];
 
 // packet id：每次更新广播数据时自增（0~255 回绕），让 HA 区分“新的一包”
 static uint8_t g_packet_id = 0;
+
+/* GAP 广播状态（供主循环编码成 PA9 闪灯频率，见 broadcaster.h 说明）。
+   初值取一个"非 ADVERTISING"的值：在 StartDevice 真正成功之前，
+   主循环一定显示慢闪 —— 这样"慢闪"就明确代表"广播还没起来"。 */
+volatile uint8_t g_gap_adv_state = 0xFF;
 
 /*********************************************************************
  * LOCAL FUNCTIONS
@@ -124,10 +248,15 @@ static gapRolesBroadcasterCBs_t Broadcaster_BroadcasterCBs = {
 static void THL_ReadAndSend(uint16_t fast_ms)
 {
     aht30_data_t  th;
+#if THL_HAS_LIGHT
     ltr303_data_t light;
+#endif
     int16_t  tx100;
     uint16_t hx100;
-    uint32_t lux;
+#if THL_HAS_LIGHT
+    uint32_t lux;       /* 原始照度，单位 lx（仅用于打印） */
+    uint32_t lux_x100;  /* 上射频的值：lx × 100（BTHome factor 0.01） */
+#endif
     uint8_t  bat;
     int      ret;
 
@@ -140,14 +269,18 @@ static void THL_ReadAndSend(uint16_t fast_ms)
     if (ret != 0) {
         PRINT("AHT30 init err:%d\r\n", ret);
     }
+#if THL_HAS_LIGHT
     ret = ltr303_init(LTR303_GAIN_1X, LTR303_INTEG_100MS);
     if (ret != 0) {
         PRINT("LTR303 init err:%d\r\n", ret);
     }
+#endif
 
-#if defined(THL_USB_LOG)
+#if defined(THL_I2C_SCAN)
     // 诊断：扫描总线上所有 ACK 的 7-bit 地址，确认 LTR303 是否真在 0x29（或别的地址），
     //       以及 AHT30 是否在 0x38。看清"谁在总线上"是排查 -2 的关键。
+    // ★ 默认关闭（宏在 CH592SFR.h）：总线被拉死时这 112 次 probe 会让主循环冻结
+    //   数十秒以上，排查"卡在哪一步"期间必须关掉。
     {
         uint8_t a;
         PRINT("I2C scan:");
@@ -170,7 +303,7 @@ static void THL_ReadAndSend(uint16_t fast_ms)
         hx100 = 0;
         PRINT("AHT30 read err:%d\r\n", ret);
 #if defined(THL_USB_LOG)
-        /* dump 原始 6 字节：区分"真 busy(bit7=0 但数据有效)"还是"读回全 0(总线异常)" */
+        /* dump 原始 6 字节：区分"真忙（bit7=1，测量没完成）"还是"读回全 0（总线异常）" */
         {
             uint8_t rb[6];
             i2c_write_to(AHT30_ADDR, (uint8_t[]){AHT30_CMD_TRIGGER, 0x33, 0x00}, 3, true, true);
@@ -185,60 +318,99 @@ static void THL_ReadAndSend(uint16_t fast_ms)
 #endif
     }
 
-    // 3) 读取光照
+#if THL_HAS_LIGHT
+    // 3) 读取光照（本板无 LTR303，整段不参与编译）
     ret = ltr303_read(&light);
     if (ret == 0 && light.valid) {
         lux = (uint32_t)(light.lux + 0.5f);
-        if (lux > 0xFFFFFF) lux = 0xFFFFFF;
     } else {
         lux = 0;
         PRINT("LTR303 read err:%d\r\n", ret);
     }
 
+    /* BTHome v2 的 illuminance(0x05) 因子是 0.01 lx → 空口必须发 lux*100。
+       （此前直接把 lux 发出去，读数会相差 100 倍，且当时 object id 还写错成 0x04。
+         uint24 上限 16777215 → 最大可表示 167772.15 lx，够用。） */
+    lux_x100 = (lux > 167772u) ? 0xFFFFFFu : (lux * 100u);
+#endif
+
     // 4) 电池电量（芯片内部 VBAT 测量，射频关闭时读数准）
     bat = getBatPercent();
 
-#if defined(THL_DEBUG)
+#if defined(THL_DEBUG) || defined(THL_USB_LOG)
+  #if THL_HAS_LIGHT
     PRINT("Temp:%d.%02dC Humi:%d.%02d%% Lux:%lu Bat:%d%%\r\n",
           tx100 / 100, tx100 % 100,
           hx100 / 100, hx100 % 100,
           (unsigned long)lux, bat);
+  #else
+    PRINT("Temp:%d.%02dC Humi:%d.%02d%% Bat:%d%%\r\n",
+          tx100 / 100, tx100 % 100,
+          hx100 / 100, hx100 % 100, bat);
+  #endif
 #endif
 
-    // 5) 编码 BTHome v2 载荷
-    advertData[9]  = g_packet_id++;
-    advertData[11] = bat;
+    // 5) 编码 BTHome v2 载荷（偏移用 ADV_OFS_* 宏，勿写死数字）
+    advertData[ADV_OFS_PACKET_ID] = g_packet_id++;
+    advertData[ADV_OFS_BATTERY]   = bat;
 
     // 温度 int16 (2 补码)，小端
-    advertData[13] = (uint8_t)(tx100 & 0xFF);
-    advertData[14] = (uint8_t)((tx100 >> 8) & 0xFF);
+    advertData[ADV_OFS_TEMP]     = (uint8_t)(tx100 & 0xFF);
+    advertData[ADV_OFS_TEMP + 1] = (uint8_t)((tx100 >> 8) & 0xFF);
 
     // 湿度 uint16，小端
-    advertData[16] = (uint8_t)(hx100 & 0xFF);
-    advertData[17] = (uint8_t)((hx100 >> 8) & 0xFF);
+    advertData[ADV_OFS_HUMI]     = (uint8_t)(hx100 & 0xFF);
+    advertData[ADV_OFS_HUMI + 1] = (uint8_t)((hx100 >> 8) & 0xFF);
 
-    // 光照 uint24，小端
-    advertData[19] = (uint8_t)(lux & 0xFF);
-    advertData[20] = (uint8_t)((lux >> 8) & 0xFF);
-    advertData[21] = (uint8_t)((lux >> 16) & 0xFF);
+#if THL_HAS_LIGHT
+    // 光照 uint24，小端（object id 0x05，值为 lx×100）
+    advertData[ADV_OFS_LUX]     = (uint8_t)(lux_x100 & 0xFF);
+    advertData[ADV_OFS_LUX + 1] = (uint8_t)((lux_x100 >> 8) & 0xFF);
+    advertData[ADV_OFS_LUX + 2] = (uint8_t)((lux_x100 >> 16) & 0xFF);
+#endif
 
-    // 6) 热更新广播数据并开射频连发
+    // 6) 热更新广播数据
+    //    ★★★ 2026-12-09 实测纠正：本协议栈【不接受】在"广播进行中"更新广播数据。
+    //      表现：GAPRole_SetParameter(GAPROLE_ADVERT_DATA, ...) 返回被忽略，
+    //            空口上的载荷一直是最初那份全 0 的 advertData —— 设备能看到、
+    //            名字正常、服务数据长度正常，但 packet id / 温度 / 湿度 / 电量全是 00。
+    //      这就是"广播正常但数据全 0"的根因（12-08 版本能出数据，是因为它每轮
+    //      都是"先开广播 800ms 再关掉"，更新载荷时广播恰好是关着的）。
+    //    → 因此：更新载荷之前，必须让广播处于【已关闭】状态；
+    //      更新完成后再使能一次，协议栈会带着新载荷重新开播。
+    //      持续/准持续模式靠下面第 7 步的"开窗-关窗"保证这一点，不要图省事去掉。
     GAPRole_SetParameter(GAPROLE_ADVERT_DATA, sizeof(advertData), advertData);
     adv_set_interval(ADV_INT_SHORT_TICKS);
+
+    // 7) 广播占空比 / 自愈。
+    //    ★ 由 THL_ADV_LOWPOWER 独立控制，【不再】挂在 THL_USB_LOG 上——
+    //      否则"关日志"会顺带把广播从持续变成 8% 占空比，一次改动动两个变量，
+    //      排查结论直接失效（这是踩过的坑，见 CH592SFR.h 中该宏的说明）。
+    //    ★ 无宏（当前）= 准持续广播：每轮开 9.5s、关约 0.35s，占空比 95%。
+    //      那段关闭窗口不是省电用的，是给下一轮"更新载荷"留的（见上一步）。
+#if defined(THL_ADV_LOWPOWER)
+    /* 低功耗模式：本次只广播 fast_ms，到时由 BC_EVT_STOP_ADV 关射频 */
     {
         uint8_t adv = TRUE;
         GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv), &adv);
     }
-
-    // 7) 关闭广播任务。USB 日志(调试)模式下不自动关射频 -> 持续广播，
-    //    便于 nRF Connect 稳定抓到设备，隔离"看不到广播"是占空比问题还是 RF/天线硬件问题。
-    //    正式运行(无 THL_USB_LOG)仍按 ADV_FAST_MS 突发 + 深睡。
-#if defined(THL_USB_LOG)
-    tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);  /* 仅清掉可能遗留的关闭任务 */
-#else
     tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);
     tmos_start_task(Broadcaster_TaskID, BC_EVT_STOP_ADV,
                     MS1_TO_SYSTEM_TIME(fast_ms));
+#else
+    /* 分段广播模式：读完传感器 -> 载荷已更新（此时广播是关的）-> 重新开播，
+       并预约 ADV_CONT_MS 后关射频，为下一轮留出约 (SAMPLE_MS - ADV_CONT_MS) 的
+       关闭窗口 —— 该窗口既保证下一轮"更新载荷"时广播是关的，也是唯一的省电来源。
+       ★ 这里必须【无条件】使能，不能写成"只在掉出 ADVERTISING 时才使能"：
+         因为每轮结束 BC_EVT_STOP_ADV 都会主动把广播关掉，若只在异常时才使能，
+         广播会永久停在关闭状态（或者首次之后再也不更新）。 */
+    {
+        uint8_t adv = TRUE;
+        GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv), &adv);
+    }
+    tmos_stop_task(Broadcaster_TaskID, BC_EVT_STOP_ADV);
+    tmos_start_task(Broadcaster_TaskID, BC_EVT_STOP_ADV,
+                    MS1_TO_SYSTEM_TIME(ADV_CONT_MS));
 #endif
 }
 
@@ -250,13 +422,31 @@ void Broadcaster_Init(void)
     Broadcaster_TaskID = TMOS_ProcessEventRegister(Broadcaster_ProcessEvent);
 
     {
-        uint8_t initial_advertising_enable = TRUE;
+        /* ★ 2026-12-09：初始【不】开广播，改为等第一次采样把真实数据写进去之后再开。
+           原因：advertData 的初值里温度/湿度/电量/packet id 全是 0，
+                 若此时就把广播开起来，头 10 秒空口上发的是一包"看起来合法但全 0"
+                 的 BTHome 数据（HA 会先建出 0.00°C 的实体）。
+                 更关键的是——本协议栈不接受"广播进行中"更新载荷（见 THL_ReadAndSend
+                 第 6 步说明），先开播反而会把第一次更新吞掉。
+           代价：上电后约 650ms 才开始广播（500ms 等到采样 + 约 150ms 读传感器）。 */
+        uint8_t initial_advertising_enable = FALSE;
+        /* 广播类型：ADV_NONCONN_IND(0x03) —— 不可连接、不可扫描。
+           ★ 实测结论（2026-12-05，两次踩坑）：本工程必须用 0x03，不要改成
+             ADV_SCAN_IND(0x02)。GAPRole_Broadcaster 角色实现在闭源的
+             libCH59xBLE.a 里，把类型设成 SCAN_IND 后设备直接从扫描列表中消失
+             （包不上空口或角色启动被拒），且无任何错误日志。
+             同理也不能去掉 adv_data 的 Flags 段（同样导致整包被过滤）。
+           代价：scan_rsp 永不上射频，所以 scanRspData 里的完整名看不到，
+                设备名只能取 adv_data 里的短名 "THL-Sen"。 */
         uint8_t initial_adv_event_type = GAP_ADTYPE_ADV_NONCONN_IND;
+        uint8_t adv_channel_map = GAP_ADVCHAN_ALL; /* 37|38|39 三信道全开（对齐 PIR-BTHome 参考工程） */
 
         GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED,
                              sizeof(uint8_t), &initial_advertising_enable);
         GAPRole_SetParameter(GAPROLE_ADV_EVENT_TYPE,
                              sizeof(uint8_t), &initial_adv_event_type);
+        GAPRole_SetParameter(GAPROLE_ADV_CHANNEL_MAP,
+                             sizeof(uint8_t), &adv_channel_map);
         GAPRole_SetParameter(GAPROLE_ADVERT_DATA,
                              sizeof(advertData), advertData);
         GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA,
@@ -282,20 +472,36 @@ uint16_t Broadcaster_ProcessEvent(uint8_t task_id, uint16_t events)
         return (events ^ SYS_EVENT_MSG);
     }
 
-    // 启动设备：先发一包让 HA 看到设备在线，随后进入周期采样
+    // 启动设备：先让广播真正站起来，再开始采样
     if (events & SBP_START_DEVICE_EVT) {
         GAPRole_BroadcasterStartDevice(&Broadcaster_BroadcasterCBs);
 
-        // 开机先采样并发一包，随后 STOP 关射频进入深睡
-        THL_ReadAndSend(ADV_FAST_MS);
+        /* ★★★ 2026-12-05 关键修复：绝对不要在这里立即调用 THL_ReadAndSend()。
 
-        // 启动周期采样（10s 一次）
+           原因（这是"测试固件能广播、正式固件不能"的根本差异）：
+           THL_ReadAndSend() 内含约 250~300ms 的【纯忙等】：
+               aht30_init() 校准      DelayMs(40)
+               aht30_read() 测量      DelayMs(80)
+               ltr303_init()          DelayMs(10)
+               ltr303_read() 积分     DelayMs(110)
+               getBatPercent()        mDelaymS(10) + 11 次 ADC
+           这些 Delay / mDelay 都是死循环空转，期间 TMOS_SystemProcess() 一次都不跑。
+
+           而 GAPRole_BroadcasterStartDevice() 只是把"启动广播"这件事排进协议栈，
+           真正把射频拉起来、把首包发出去，需要 TMOS 持续调度若干轮才能完成。
+           紧接着阻塞 300ms，等于把刚点着的火立刻捂灭 —— 报文发不出去，
+           且时序被打乱后再难恢复。测试固件 ble_test_main.c 在 StartDevice 之后
+           立刻 return，主循环畅通无阻，所以它一直正常。
+
+           改法：StartDevice 后立刻返回，让 TMOS 空跑 500ms 把广播彻底稳住，
+           再由 BC_EVT_SENSOR 去读传感器。 */
         tmos_start_task(Broadcaster_TaskID, BC_EVT_SENSOR,
-                        MS1_TO_SYSTEM_TIME(SAMPLE_MS));
+                        MS1_TO_SYSTEM_TIME(500));
+
         return (events ^ SBP_START_DEVICE_EVT);
     }
 
-    // 周期采样：读传感器 -> 发一包 -> 排下一次
+    // 周期采样：读传感器 -> 更新载荷并（在低功耗模式下）触发一次广播突发
     if (events & BC_EVT_SENSOR) {
         THL_ReadAndSend(ADV_FAST_MS);
         tmos_start_task(Broadcaster_TaskID, BC_EVT_SENSOR,
@@ -329,6 +535,9 @@ static void Broadcaster_ProcessTMOSMsg(tmos_event_hdr_t *pMsg)
  *********************************************************************/
 static void Broadcaster_StateNotificationCB(gapRole_States_t newState)
 {
+    /* ★ 记录状态给主循环做闪灯编码（这是不用 USB 就能读出 GAP 状态的唯一途径） */
+    g_gap_adv_state = (uint8_t)newState;
+
     switch (newState) {
         case GAPROLE_STARTED:
             PRINT("Initialized..\n");

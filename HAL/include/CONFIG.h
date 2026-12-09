@@ -79,11 +79,34 @@
 #define BLE_MAC                             FALSE
 #endif
 #ifndef DCDC_ENABLE
-#define DCDC_ENABLE                         TRUE
+// 【RF 排查记录 2026-12-05】曾出现"不广播"，当时怀疑本宏，改为 FALSE 后恢复，
+// 但随后改回 TRUE 仍能正常广播 —— 经比对二进制确认两次 TRUE 版本的 hex 字节数
+// (361631) 与 main 反汇编地址完全一致，即固件从未改变，故【DCDC 不是原因】。
+// 真正变量是重新编译烧录这一动作（首次很可能未烧录成功），或上电/DCDC 启动偶发问题。
+// 本板硬件已确认：VSW 经 10uH(L1) 接 VDCID，VDCID 需 4.7uF 到地，VDCIA 为独立引脚
+// （0.1uF/0.47uF），与官方 CH592SCH 最小系统一致，可安全开启 DCDC。
+// 注意：DCDC 启动失败在软件上无法回退 —— 内核电压塌陷后芯片已复位，处理代码执行不到。
+// 若日后重现"不广播"，请先反复上电 10 次统计复现率，再怀疑电源余量。
+//
+// 【2026-12-05 晚 再次排查：信号强度 RSI -86dBm @ <1米，严重异常】
+// 现象：能扫到广播，但 RSSI 只有 -86dBm（0dBm 发射、不到 1 米应为 -40~-60dBm），
+//       且时有时无。功率差 20~40dB，靠调 TX power（最大仅 +4dBm）根本补不回来。
+// 指向【供电不足】或【天线/匹配】。DCDC 若因电感虚焊/接触不良而输出电压不足，
+// 会导致发射功率大幅下降 + 偶发异常，与"间歇"现象吻合。
+// → 故本宏临时改 FALSE（走内部 LDO）做单变量对比：
+//     RSSI 明显变好  => 锁定 DCDC/电感供电问题（硬件排查 L1 焊接与 4.7uF）
+//     RSSI 无变化    => 排除 DCDC，转查天线与匹配电路
+// 对比完成后请改回 TRUE（LDO 模式功耗明显更高，不适合电池运行）。
+#define DCDC_ENABLE                         FALSE
 #endif
 #ifndef HAL_SLEEP
 // 轻休眠：打开后 TMOS 空闲时自动调用 CH59x_LowPower 在广播事件间隙睡眠（见 MCU.c:148 idleCB）。
 // 注：官方建议放在工程预处理宏里定义；此处直接在代码里开，方便测试。
+// 【2026-09-14】RF 调试期请勿在此打开：工程预处理里已加 HAL_SLEEP=FALSE（见 .cproject
+// 的 Defined symbols）。HAL_SLEEP=TRUE 时 HAL_SleepInit() 会开 RTC 触发(RB_RTC_TRIG_EN)
+// 并使能 RTC 中断，而 R32_RTC_TRIG 只有 CH59x_LowPower 真正入睡时才由 RTC_SetTignTime()
+// 重装——若应用层再用高频任务阻止睡眠，RTC 中断会常开抢占并饿死射频 LLE 中断
+// （BLEL_IRQn 优先级 0xF0），表现为 GAP 报 Advertising 但一个广播包都发不出去。
 #define HAL_SLEEP                           TRUE
 #endif
 #ifndef SLEEP_RTC_MIN_TIME                   
@@ -102,7 +125,17 @@
 #define HAL_LED                             FALSE
 #endif
 #ifndef TEM_SAMPLE
-#define TEM_SAMPLE                          TRUE
+// THL: 2026-12-05 关闭 BLE 库内部温度校准（原 TRUE）。
+// 原因：TEM_SAMPLE=TRUE 时 BLE 库会周期调用 HAL_GetInterTempValue()，
+// 而该函数（HAL/MCU.c:278）内部是：
+//     ADC_InterTSSampInit();
+//     R8_ADC_CONVERT |= RB_ADC_START;
+//     while(R8_ADC_CONVERT & RB_ADC_START);   <-- 【无超时】
+// 本工程 adc.c 也独占 ADC（内部 VBAT 通道 + 外部 PA13 通道），两者抢同一外设。
+// 若 BLE 回调插在 adc.c 采样中间，R8_ADC_CHANNEL / R8_ADC_CFG 已被改成 VBAT，
+// 这个 while 可能永远等不到温度通道转换完成 -> BLE 库内部卡死 -> 射频停发。
+// Broadcaster 无连接、无频偏补偿需求（室内常温），关闭只损失自动频偏微调。
+#define TEM_SAMPLE                          FALSE
 #endif
 #ifndef BLE_CALIBRATION_ENABLE
 #define BLE_CALIBRATION_ENABLE              TRUE
@@ -111,7 +144,14 @@
 #define BLE_CALIBRATION_PERIOD              120000
 #endif
 #ifndef BLE_SNV
-#define BLE_SNV                             TRUE
+// THL: 2026-12-05 关闭 SNV（原 TRUE）。★ 这与"首次能广播、重新上电就不广播"高度相关。
+// Broadcaster 无连接、无绑定，SNV 对本工程毫无用处，却有两个实际危害：
+// ① Lib_Write_Flash_592A（HAL/MCU.c:61）会 EEPROM_ERASE 整个 4KB 扇区再写回。
+//    flash 擦写期间 CPU 取指停顿、射频中断被挂起 -> 直接丢广播包。
+// ② 重启后库会从 SNV 恢复上次保存的 GAP 参数/状态，可能覆盖现场设置的
+//    "广播使能" -> 现象正是"第一次能广播，断电重启后就不广播了"。
+// 关闭后库不再读写 flash，两个问题同时消失。
+#define BLE_SNV                             FALSE
 #endif
 #ifndef BLE_SNV_ADDR
 #define BLE_SNV_ADDR                        0x77000-FLASH_ROM_MAX_SIZE

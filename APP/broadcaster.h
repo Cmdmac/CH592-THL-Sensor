@@ -26,6 +26,20 @@ extern "C" {
 #define BC_EVT_STOP_ADV              0x0004
 
 /*********************************************************************
+ * 诊断用：GAP 广播状态
+ *
+ * 由 Broadcaster_StateNotificationCB() 实时更新，主循环据此把 PA9 闪烁频率
+ * 编码成"当前处于哪个 GAP 状态"——不依赖 USB 日志就能读出状态。
+ *
+ * 这是排查"扫不到广播"的关键手段，因为它把两类完全不同的故障分开：
+ *   ADVERTISING（快闪）但扫不到  -> 协议栈认为在广播，问题在射频/广播参数/天线
+ *   非 ADVERTISING（慢闪）       -> 广播压根没启动，问题在 GAP 启动流程
+ *
+ * 取值见 gapRole_States_t（GAPROLE_STARTED / ADVERTISING / WAITING / ERROR 等）。
+ *********************************************************************/
+extern volatile uint8_t g_gap_adv_state;
+
+/*********************************************************************
  * FUNCTIONS
  */
 

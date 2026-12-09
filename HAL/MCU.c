@@ -140,9 +140,14 @@ void CH59x_BLEInit(void)
     cfg.srandCB = SYS_GetSysTickCnt;
 #if(defined TEM_SAMPLE) && (TEM_SAMPLE == TRUE)
     cfg.tsCB = HAL_GetInterTempValue; // 根据温度变化校准RF和内部RC( 大于7摄氏度 )
-  #if(CLK_OSC32K)
+#endif
+    /* THL 2026-12-05: 把 LSI(内部32K RC) 校准从上面的 TEM_SAMPLE 条件块中【移出】。
+       原因：本工程已关闭 TEM_SAMPLE（避免 BLE 库温度采样与 adc.c 抢占 ADC），
+       但原来 rcCB 嵌在那个条件里，会导致"关闭温度采样"连带失去 32K 校准。
+       本工程 CLK_OSC32K=1 用内部 RC，不校准会产生频偏，拖累广播间隔精度。
+       两者本不相干，解耦后各自独立控制。 */
+#if(CLK_OSC32K)
     cfg.rcCB = Lib_Calibration_LSI; // 内部32K时钟校准
-  #endif
 #endif
 #if(defined(HAL_SLEEP)) && (HAL_SLEEP == TRUE)
     cfg.idleCB = CH59x_LowPower; // 启用睡眠

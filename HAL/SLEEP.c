@@ -64,7 +64,23 @@ uint32_t CH59x_LowPower(uint32_t time)
     // LOW POWER-sleep模式
     if(!RTCTigFlag)
     {
-        LowPower_Sleep(RB_PWR_RAM2K | RB_PWR_RAM24K | RB_PWR_EXTEND | RB_XT_PRE_EN );
+        /* ★ 2026-12-09 复核对齐（本行参数已恢复原样，勿再删 RB_XT_PRE_EN）
+           【实测结论】去掉 RB_XT_PRE_EN 后：静置电流无改善，发射期反而 900uA -> 1.2mA。
+                     属反向优化，已回退。
+           【源码真相，见 SRC/StdPeriphDriver/CH59x_pwr.c:310/322】
+             第 310 行 `R16_POWER_PLAN &= ~RB_XT_PRE_EN;` 是【无条件】执行的，
+             所以参数里这个标志在寄存器层面根本不会生效 —— 它字面上"XT 提前使能"的含义是假的。
+             第 322 行 `if((rm & RB_XT_PRE_EN) == 0) R8_PLL_CONFIG |= (1 << 5);`
+             才是它真正的唯一作用：**不传该标志 = 睡眠时关闭 PLL**。
+             => 传 RB_XT_PRE_EN（原样）表示睡眠期间【保持 PLL 运行】，唤醒后立即可用；
+                不传则关 PLL，唤醒需重锁，代价体现在发射期电流上升（实测 1.2mA）。
+           【300uA 底噪的真正来源，尚未处理】
+             CH59x_pwr.c:299-300 在每次睡眠前把 HSE 驱动电流拉到 150% 额定：
+                 x32Mpw = (x32Mpw & 0xfc) | 0x03;  // 150%
+             32M 晶振在 150% 驱动下本身就是 200~300uA 量级，与实测静置 300uA 吻合。
+             若要继续压底噪，应改这里（150% -> 100%，0x03 -> 0x02），但那属于 SRC 驱动库，
+             且会削弱唤醒后的起振裕度，需单独验证 BLE 时序，未获同意前不动。 */
+        LowPower_Sleep(RB_PWR_RAM2K | RB_PWR_RAM24K | RB_PWR_EXTEND | RB_XT_PRE_EN);
         HSECFG_Current(HSE_RCur_100); // 降为额定电流(低功耗函数中提升了HSE偏置电流)
         i = RTC_GetCycle32k();
         while(i == RTC_GetCycle32k());

@@ -42,6 +42,7 @@ int aht30_read(aht30_data_t *data)
     }
 
     data->valid = false;
+    data->status = 0;
 
     /* Send measurement trigger command */
     ret = i2c_write_to(AHT30_ADDR, cmd, 3, true, true);
@@ -49,21 +50,37 @@ int aht30_read(aht30_data_t *data)
         return ret;
     }
 
-    /* Poll status bit7 until idle (1). AHT30 measurement takes up to 80ms;
-       a fixed DelayMs(AHT30_MEAS_DELAY_MS) was borderline and often caught the
-       sensor still busy (bit7=0) although the data was already latched — that
-       caused the spurious -3. Poll instead, with a ~120ms timeout. */
-    for (tries = 0; tries < 30; tries++) {
-        DelayMs(4);
+    /* ★ 先等满 80ms 再读状态字（datasheet 明确要求）：
+       "主机发出测量命令(0xAC,0x33,0x00)后，未延时80ms则状态字 Bit7 可能为 1，
+        此时读到的为【前一次】测量命令的温湿度数据。"
+       所以先死等 80ms，让本次测量真正跑起来，再轮询 bit7。 */
+    DelayMs(AHT30_MEAS_DELAY_MS);   /* 80ms，保证进入测量态 */
+
+    /* ★★★ 2026-12-09 关键修正：状态字 bit7 的极性之前写反了。
+       AHT20/AHT30 手册（表"状态位说明"）：
+         Bit7 = 1 → 设备【忙】，处于测量状态，数据不可读
+         Bit7 = 0 → 设备【空闲】，数据可正常读取
+       原代码写成 `if (buf[0] & 0x80) break;`（注释还标成 "idle"），
+       等于"读到忙就跳出、读到空闲就继续等"，与手册完全相反，必然等到超时返回 -3。
+       空口实测到的状态字（0x14 / 0x18）bit7 都是 0 —— 传感器早就空闲、数据有效，
+       是这段判断把好数据扔了。
+       旁证：旧版每 4ms 就读一次、30 次循环，会在传感器还没测完（bit7=1）时
+       立刻 break，拿到的其实是【上一次】测量的旧值 —— 那时能显示 31°C，
+       看起来"正常"，实际是滞后一个周期的数据。 */
+    for (tries = 0; tries < 10; tries++) {
         ret = i2c_read_from(AHT30_ADDR, buf, 6, true, 500);
-        if (ret >= 6 && (buf[0] & 0x80)) {
-            break;  /* idle -> fresh data ready */
+        if (ret >= 6) {
+            data->status = buf[0];   /* 诊断：记录最后一次状态字节 */
+            if ((buf[0] & 0x80) == 0) {
+                break;  /* bit7=0 -> 空闲，数据有效 */
+            }
         }
+        DelayMs(8);     /* 仍 busy，继续等（测量上限约 80ms，这里总余量 ~80ms） */
     }
     if (ret < 6) {
         return -2;  /* Not enough data received */
     }
-    if ((buf[0] & 0x80) == 0) {
+    if (buf[0] & 0x80) {
         return -3;  /* Sensor still busy after timeout */
     }
 
